@@ -1,0 +1,2423 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "keyring>=25",
+#     "truststore>=0.10",
+# ]
+# ///
+"""arXiver: a digest of new arXiv papers, sorted into your own categories.
+
+Everything lives in the folder that holds this file, wherever that is:
+config.toml (your settings), summaries/ (the digests) and data/ (state, cache
+and log).  All dates and times are UTC.
+
+How a run decides what to fetch
+-------------------------------
+arXiv only exposes a paper (API and RSS alike) after its nightly
+announcement, often days after the paper's submission date.  Asking for
+"papers submitted since yesterday" therefore misses whole batches.  Instead,
+every run
+
+1. searches a submission-date window that starts some days (lookback_days)
+   before the last *successful* run, but never further back than
+   max_catchup_days, and
+2. keeps only papers that no earlier digest listed (data/seen.json).
+
+The latest announcement is cross-checked too: from the RSS feed or, when the
+feed is down or empty, from the listing page.  Papers there that the window
+missed are added.
+
+A run only counts as successful when arXiv answered completely.  Otherwise
+nothing is lost: the next run looks at the same window again.
+
+Usage
+-----
+    arxiver.py                      menu (in a terminal), otherwise a run
+    arxiver.py run                  fetch whatever is new since the last run
+    arxiver.py run --dry-run        fetch and count only: no AI calls, no files
+    arxiver.py run --since DATE     report everything submitted since DATE
+    arxiver.py setup                enter or change the API key
+    arxiver.py schedule on|off|status
+"""
+
+import argparse
+import concurrent.futures
+import datetime
+import getpass
+import hashlib
+import html
+import json
+import os
+import plistlib
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import traceback
+import unicodedata
+import webbrowser
+import xml.etree.ElementTree as ET
+from datetime import timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, getproxies, urlopen
+
+APP = "arXiver"
+VERSION = "1.0"
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.toml"
+SUMMARY_DIR = BASE_DIR / "summaries"
+DATA_DIR = BASE_DIR / "data"
+STATE_PATH = DATA_DIR / "state.json"
+SEEN_PATH = DATA_DIR / "seen.json"
+CACHE_PATH = DATA_DIR / "analysis_cache.json"
+LOG_PATH = DATA_DIR / "arxiver.log"
+LOCK_PATH = DATA_DIR / "run.lock"
+
+KEYRING_SERVICE = "arxiver"
+
+# The services that can do the classification.  Each has its own key, kept
+# under its own name, so switching back and forth loses nothing.
+PROVIDERS = {
+    "openai": {
+        "label": "OpenAI",
+        "env": "OPENAI_API_KEY",
+        "keyring_user": "openai-api-key",
+        "keys_url": "https://platform.openai.com/api-keys",
+    },
+    "anthropic": {
+        "label": "Anthropic",
+        "env": "ANTHROPIC_API_KEY",
+        "keyring_user": "anthropic-api-key",
+        "keys_url": "https://platform.claude.com/settings/keys",
+    },
+}
+ANTHROPIC_API_VERSION = "2026-10-21"
+# Lets Anthropic pass a request that one of its newer models declines to
+# another of its models, instead of returning no answer.
+ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+ANTHROPIC_FALLBACK_MODELS = (
+    "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-6",
+    "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-6",
+    "claude-sonnet-5-5")
+# Room for the model's thinking as well as its two-line answer.
+ANTHROPIC_MAX_TOKENS = 4096
+ANTHROPIC_EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
+
+EX_OK = 0
+EX_FAILED = 1
+EX_CONFIG = 2
+EX_TEMPFAIL = 75  # sysexits.h: try again later
+
+# arXiv announces on Sunday-Thursday evenings at 20:00 US/Eastern, which is
+# 00:00 or 01:00 UTC on Monday-Friday depending on daylight saving.  Taking
+# the later of the two keeps everything in UTC without a time-zone database.
+ANNOUNCE_HOUR_UTC = 1
+ANNOUNCE_WEEKDAYS_UTC = (0, 1, 2, 3, 4)  # Monday-Friday
+
+# arXiv asks clients to identify themselves and to send at most one request
+# every three seconds.
+ARXIV_API_ENDPOINTS = (
+    "https://export.arxiv.org/api/query",
+    "https://arxiv.org/api/query",
+)
+ARXIV_RSS_ENDPOINTS = (
+    "https://rss.arxiv.org/rss/{categories}",
+    "https://arxiv.org/rss/{categories}",
+)
+ARXIV_LISTING_URL = "https://arxiv.org/list/{category}/new"
+ARXIV_TIMEOUT_SECONDS = 45
+ARXIV_MAX_RETRIES = 5
+ARXIV_PAGE_SIZE = 100
+ARXIV_REQUEST_INTERVAL = 3.0
+ARXIV_RETRYABLE_HTTP = (408, 429, 500, 502, 503, 504)
+
+AI_TIMEOUT_SECONDS = 90
+AI_ATTEMPTS = 4
+
+LOCK_STALE_SECONDS = 3 * 3600
+LOG_MAX_BYTES = 2_000_000
+CACHE_KEEP_DAYS = 45
+
+_ATOM = "{http://www.w3.org/2005/Atom}"
+_OPENSEARCH = "{http://a9.com/-/spec/opensearch/1.1/}"
+_ARXIV_NS = "{http://arxiv.org/schemas/atom}"
+_DC = "{http://purl.org/dc/elements/1.1/}"
+
+
+class ConfigError(Exception):
+    """config.toml is missing, unreadable or does not make sense."""
+
+
+class ArxivUnavailable(Exception):
+    """arXiv could not give a complete answer, even after retries."""
+
+
+class _TransientArxivError(Exception):
+    """A response that looked fine at the HTTP level but was not."""
+
+
+class FatalAIError(Exception):
+    """Retrying cannot help (bad key, no quota, unknown model)."""
+
+
+class _AIHTTPError(Exception):
+    def __init__(self, status, code, message, retry_after=None):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+        self.code = code
+        self.message = message
+        self.retry_after = retry_after
+
+
+# --------------------------------------------------------------------------
+# Settings (config.toml)
+# --------------------------------------------------------------------------
+
+_DEFAULTS = {
+    "you": {"name": "", "contact_email": ""},
+    "arxiv": {"categories": ["quant-ph"]},
+    "digest": {"title": "arXiv digest", "format": "html",
+               "open_in_browser": "manual"},
+    "ai": {"provider": "openai", "parallel_requests": 4},
+    "openai": {"model": "gpt-6-luna",
+               "base_url": "https://api.openai.com/v1"},
+    "anthropic": {"model": "claude-opus-5-6",
+                  "base_url": "https://api.anthropic.com/v1",
+                  "effort": "low"},
+    "fetch": {"first_run_days": 3, "max_catchup_days": 14,
+              "lookback_days": 10},
+    "schedule": {"hour_utc": 6, "max_start_delay_minutes": 20},
+    "classification": {"reader": "a researcher", "extra_rules": ""},
+    "watched_authors": {"heading": "Authors you follow", "names": []},
+}
+
+
+class Config:
+    """The settings, checked and with defaults filled in."""
+
+    def __init__(self, raw):
+        if not isinstance(raw, dict):
+            raise ConfigError("the settings are not a table")
+
+        def value(section, key):
+            default = _DEFAULTS[section][key]
+            table = raw.get(section, {})
+            if not isinstance(table, dict):
+                raise ConfigError(f"[{section}] should be a section, "
+                                  "not a single value")
+            found = table.get(key, default)
+            if key == "open_in_browser":
+                ok = isinstance(found, (bool, str))
+            elif isinstance(default, int):  # true/false is not a number
+                ok = isinstance(found, int) and not isinstance(found, bool)
+            else:
+                ok = isinstance(found, type(default))
+            if not ok:
+                raise ConfigError(
+                    f"[{section}] {key} should be "
+                    f"{_kind_name(default)}, but it is {found!r}")
+            return found
+
+        def number(section, key, low, high):
+            found = value(section, key)
+            if not low <= found <= high:
+                raise ConfigError(f"[{section}] {key} should be between "
+                                  f"{low} and {high}, but it is {found}")
+            return found
+
+        self.name = value("you", "name").strip()
+        self.contact_email = value("you", "contact_email").strip()
+
+        self.arxiv_categories = [str(c).strip()
+                                 for c in value("arxiv", "categories")]
+        if not self.arxiv_categories:
+            raise ConfigError("[arxiv] categories is empty; name at least "
+                              'one, for example ["quant-ph"]')
+        for category in self.arxiv_categories:
+            if not re.fullmatch(r"[a-z-]+(\.[A-Za-z-]+)?", category):
+                raise ConfigError(
+                    f"[arxiv] categories: {category!r} does not look like "
+                    'an arXiv category (examples: "quant-ph", "cs.LG")')
+
+        self.title = value("digest", "title").strip() or "arXiv digest"
+        self.format = value("digest", "format").strip().lower()
+        if self.format not in ("html", "org", "both"):
+            raise ConfigError('[digest] format should be "html", "org" or '
+                              f'"both", but it is {self.format!r}')
+        opening = value("digest", "open_in_browser")
+        if isinstance(opening, bool):
+            opening = "manual" if opening else "never"
+        self.open_in_browser = str(opening).strip().lower()
+        if self.open_in_browser not in ("manual", "always", "never"):
+            raise ConfigError('[digest] open_in_browser should be "manual", '
+                              '"always" or "never"')
+
+        self.provider = value("ai", "provider").strip().lower()
+        if self.provider not in PROVIDERS:
+            raise ConfigError(
+                '[ai] provider should be "openai" or "anthropic", but it '
+                f"is {self.provider!r}")
+        self.provider_label = PROVIDERS[self.provider]["label"]
+        self.parallel_requests = number("ai", "parallel_requests", 1, 16)
+        # Both sections are checked, so a mistake in the one not in use
+        # shows up now and not on the day somebody switches.
+        for section in PROVIDERS:
+            model = value(section, "model").strip()
+            base_url = value(section, "base_url").strip().rstrip("/")
+            if not model:
+                raise ConfigError(f"[{section}] model is empty")
+            if not base_url.startswith(("https://", "http://")):
+                raise ConfigError(
+                    f"[{section}] base_url should start with https://")
+            if section == self.provider:
+                self.model, self.base_url = model, base_url
+        self.effort = value("anthropic", "effort").strip().lower()
+        if self.effort not in ANTHROPIC_EFFORTS:
+            raise ConfigError(
+                '[anthropic] effort should be "low", "medium", "high", '
+                '"xhigh" or "max" (or "" to leave it out), but it is '
+                f"{self.effort!r}")
+
+        self.lookback_days = number("fetch", "lookback_days", 0, 30)
+        self.max_catchup_days = number("fetch", "max_catchup_days", 1, 60)
+        self.first_run_days = number("fetch", "first_run_days", 1, 60)
+
+        self.schedule_hour = number("schedule", "hour_utc", 0, 23)
+        self.max_start_delay_minutes = number(
+            "schedule", "max_start_delay_minutes", 0, 59)
+
+        self.reader = _clean_space(value("classification", "reader"))
+        self.extra_rules = value("classification", "extra_rules").strip()
+
+        self.watched_authors = [
+            str(name).strip() for name in value("watched_authors", "names")
+            if str(name).strip()
+        ]
+        self.watched_heading = (_clean_space(
+            value("watched_authors", "heading")) or "Authors you follow")
+
+        categories = raw.get("category", [])
+        if not isinstance(categories, list) or not categories:
+            raise ConfigError("there are no [[category]] sections; the "
+                              "digest needs at least one")
+        self.categories = []
+        known = set()
+        for index, item in enumerate(categories, 1):
+            if not isinstance(item, dict):
+                raise ConfigError(f"[[category]] number {index} is not a "
+                                  "section")
+            name = _clean_space(item.get("name", ""))
+            rule = _clean_space(item.get("rule", ""))
+            if not name or not rule:
+                raise ConfigError(f"[[category]] number {index} needs both "
+                                  "a name and a rule")
+            label = _norm_label(name)
+            if not label or label in known:
+                raise ConfigError(f"[[category]] name {name!r} is used "
+                                  "twice (names must differ in their "
+                                  "letters and digits)")
+            known.add(label)
+            self.categories.append({
+                "name": name,
+                "heading": _clean_space(item.get("heading", "")) or name,
+                "rule": rule,
+                "collapsed": bool(item.get("collapsed", False)),
+            })
+
+        self.system_prompt = _build_system_prompt(self)
+        self.prompt_hash = hashlib.sha256(
+            "\n".join(self._prompt_hash_parts()).encode("utf-8")
+        ).hexdigest()[:16]
+
+    def _prompt_hash_parts(self):
+        """What an analysis depends on: change any of it and papers are
+        classified afresh.  (OpenAI keeps the two-part form it always had,
+        so existing caches stay valid.)"""
+        if self.provider == "openai":
+            return [self.model, self.system_prompt]
+        return [self.provider, self.model, self.effort, self.system_prompt]
+
+    @property
+    def user_agent(self):
+        contact = (f"; contact: {self.contact_email}"
+                   if self.contact_email else "")
+        return f"{APP}/{VERSION} (research digest script{contact})"
+
+
+def _kind_name(default):
+    return {str: "text in quotes", int: "a whole number", bool: "true or "
+            "false", list: "a list in square brackets"}.get(
+                type(default), "a different kind of value")
+
+
+def load_config(path=CONFIG_PATH):
+    try:
+        # utf-8-sig: Windows Notepad may put a byte-order mark at the start.
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise ConfigError(f"{path} is missing; it should sit next to "
+                          "arxiver.py") from None
+    except (OSError, UnicodeError) as error:
+        raise ConfigError(f"could not read {path}: {error}") from None
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(f"config.toml has a typing mistake: {error}. "
+                          "Text needs quotes around it and lists need "
+                          "commas between their items.") from None
+    return Config(raw)
+
+
+def _build_system_prompt(cfg):
+    """The instructions to the model, built from the settings.
+
+    Cached analyses are tied to a hash of this text and the model name, so
+    changing either makes arXiver classify afresh.
+    """
+    lines = [
+        f"You classify new arXiv papers for {cfg.reader}.",
+        "",
+        "Choose exactly one category. Check the rules in this order and "
+        "take the first that applies:",
+        "",
+    ]
+    for number, category in enumerate(cfg.categories, 1):
+        lines.append(f"{number}. {category['name']}: {category['rule']}")
+    if cfg.extra_rules:
+        lines += ["", cfg.extra_rules]
+    lines += [
+        "",
+        "Reply in exactly two lines:",
+        "Line 1: the category name only, exactly as written above.",
+        'Line 2: a one- or two-sentence summary starting with "This paper '
+        'discusses".',
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+_log_handle = None
+_log_lock = threading.Lock()
+
+
+def _prepare_streams():
+    """Make printing safe everywhere.
+
+    On Windows, output that is redirected uses a legacy encoding that cannot
+    represent every character in a paper title, and a windowless scheduled
+    run has no output streams at all.
+    """
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace",
+                               line_buffering=True)
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _open_log():
+    global _log_handle
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > LOG_MAX_BYTES:
+            os.replace(LOG_PATH, LOG_PATH.with_suffix(".log.1"))
+        _log_handle = open(LOG_PATH, "a", encoding="utf-8")
+    except OSError:
+        _log_handle = None
+
+
+def _close_log():
+    global _log_handle
+    if _log_handle is not None:
+        try:
+            _log_handle.close()
+        except OSError:
+            pass
+        _log_handle = None
+
+
+def log(message=""):
+    """Print a line and, during a run, append it to data/arxiver.log."""
+    text = str(message)
+    with _log_lock:
+        try:
+            print(text, flush=True)
+        except (OSError, ValueError):
+            pass
+        if _log_handle is not None:
+            stamp = _utc_now().strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                for line in text.splitlines() or [""]:
+                    _log_handle.write(f"{stamp}  {line}\n")
+                _log_handle.flush()
+            except (OSError, ValueError):
+                pass
+
+
+def _utc_now():
+    return datetime.datetime.now(timezone.utc)
+
+
+def _parse_utc(value):
+    if not value:
+        return None
+    try:
+        result = datetime.datetime.fromisoformat(
+            str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if result.tzinfo is None:
+        result = result.replace(tzinfo=timezone.utc)
+    return result.astimezone(timezone.utc)
+
+
+def _clean_space(text):
+    return " ".join(str(text).split())
+
+
+def _interactive():
+    try:
+        return bool(sys.stdin and sys.stdin.isatty() and sys.stdout.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _replace_file(temporary_path, path):
+    """os.replace, patient with a virus scanner or sync client that holds
+    the destination open for a moment (common on Windows)."""
+    for attempt in range(6):
+        try:
+            os.replace(temporary_path, path)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.3 * (attempt + 1))
+
+
+def _atomic_write(path, text, mode=None):
+    """Write a file in full or not at all, so an interrupted run cannot
+    leave half a file behind."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary_path, mode)
+        _replace_file(temporary_path, path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def _atomic_json_write(path, data):
+    _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False,
+                                   sort_keys=True) + "\n")
+
+
+def _load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def _load_state():
+    state = _load_json(STATE_PATH, {})
+    return state if isinstance(state, dict) else {}
+
+
+def _versioned_id(raw):
+    """'http://arxiv.org/abs/2611.00144v1' or 'oai:arXiv.org:2611.00144v1'
+    -> '2611.00144v1' (old-style ids keep their 'quant-ph/' part)."""
+    text = str(raw).strip()
+    if text.startswith("oai:arXiv.org:"):
+        text = text[len("oai:arXiv.org:"):]
+    return text.rsplit("/abs/", 1)[-1]
+
+
+def _paper_key(raw):
+    """Version-less id used to recognise a paper across runs."""
+    return re.sub(r"v\d+$", "", _versioned_id(raw))
+
+
+def _abs_url(arxiv_id):
+    return f"https://arxiv.org/abs/{arxiv_id}"
+
+
+def _ago(moment, now=None):
+    seconds = ((now or _utc_now()) - moment).total_seconds()
+    if seconds < 90 * 60:
+        return f"{max(1, round(seconds / 60))} min ago"
+    if seconds < 36 * 3600:
+        return f"{round(seconds / 3600)} hours ago"
+    return f"{round(seconds / 86400)} days ago"
+
+
+# --------------------------------------------------------------------------
+# Schedule (all in UTC)
+# --------------------------------------------------------------------------
+
+
+def latest_slot(now, hour):
+    """The most recent Monday-Friday HOUR:00 UTC at or before NOW."""
+    day = now.date()
+    for _ in range(8):
+        if day.weekday() < 5:
+            slot = datetime.datetime.combine(day, datetime.time(hour),
+                                             tzinfo=timezone.utc)
+            if slot <= now:
+                return slot
+        day -= timedelta(days=1)
+    raise RuntimeError("no weekday in the last 8 days?")
+
+
+def is_due(state, cfg, now=None):
+    """True if a scheduled slot has passed since the last successful run."""
+    now = now or _utc_now()
+    last_success = _parse_utc(state.get("last_success"))
+    return (last_success is None
+            or last_success < latest_slot(now, cfg.schedule_hour))
+
+
+def announcement_between(start, end):
+    """True if an arXiv announcement fell in (start, end - 1 hour].
+
+    The hour of margin gives the API index time to catch up.  Holidays are
+    not modelled; the cross-check against the latest announcement in run()
+    covers those.
+    """
+    day = start.date()
+    latest = end - timedelta(hours=1)
+    while True:
+        announced = datetime.datetime.combine(
+            day, datetime.time(ANNOUNCE_HOUR_UTC), tzinfo=timezone.utc)
+        if announced > latest:
+            return False
+        if announced > start and day.weekday() in ANNOUNCE_WEEKDAYS_UTC:
+            return True
+        day += timedelta(days=1)
+
+
+def wait_for_network(max_seconds):
+    """After boot or resume, wait until arXiv's hostname resolves."""
+    if getproxies():
+        return True  # behind a proxy, local name lookups prove nothing
+    deadline = time.monotonic() + max_seconds
+    announced = False
+    while True:
+        try:
+            socket.getaddrinfo("export.arxiv.org", 443)
+            return True
+        except OSError as error:
+            if time.monotonic() > deadline:
+                log(f"Warning: no network ({error}); giving up for now.")
+                return False
+            if not announced:
+                log(f"Warning: no network ({error}); waiting up to "
+                    f"{max(1, round(max_seconds / 60))} min...")
+                announced = True
+            time.sleep(min(20, max(1, max_seconds / 4)))
+
+
+def _acquire_lock():
+    """True if this is the only run.  A lock older than three hours is
+    taken to be left over from a run that was killed."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - LOCK_PATH.stat().st_mtime
+            except OSError:
+                continue
+            if age < LOCK_STALE_SECONDS:
+                return False
+            try:
+                LOCK_PATH.unlink()
+            except OSError:
+                return False
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()} {_utc_now().isoformat()}\n")
+        return True
+    return False
+
+
+def _release_lock():
+    try:
+        LOCK_PATH.unlink()
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# arXiv access
+# --------------------------------------------------------------------------
+
+_last_request = 0.0
+
+
+def _retry_delay(error, attempt):
+    """Return a polite delay, honouring Retry-After from the server."""
+    headers = getattr(error, "headers", None)
+    retry_after = headers.get("Retry-After") if headers else None
+    if retry_after:
+        try:
+            return max(1.0, min(float(retry_after), 120.0))
+        except ValueError:
+            try:
+                retry_date = parsedate_to_datetime(retry_after)
+                return max(1.0, min((retry_date - _utc_now()).total_seconds(),
+                                    120.0))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return min(5.0 * (2**attempt), 60.0)
+
+
+def _arxiv_get(cfg, url, accept, handle):
+    """GET URL from arXiv and return HANDLE(body), retrying transient
+    failures (HANDLE may raise _TransientArxivError for a bad body), and
+    keeping to arXiv's one request every three seconds."""
+    global _last_request
+    last_error = None
+    for attempt in range(ARXIV_MAX_RETRIES):
+        wait = ARXIV_REQUEST_INTERVAL - (time.monotonic() - _last_request)
+        if wait > 0:
+            time.sleep(wait)
+        retryable = True
+        try:
+            request = Request(url, headers={"User-Agent": cfg.user_agent,
+                                            "Accept": accept})
+            try:
+                with urlopen(request,
+                             timeout=ARXIV_TIMEOUT_SECONDS) as response:
+                    body = response.read()
+            finally:
+                _last_request = time.monotonic()
+            return handle(body)
+        except HTTPError as error:
+            last_error = error
+            retryable = error.code in ARXIV_RETRYABLE_HTTP
+        except (_TransientArxivError, URLError, TimeoutError,
+                OSError) as error:
+            last_error = error
+        if not retryable:
+            break
+        if attempt + 1 < ARXIV_MAX_RETRIES:
+            delay = _retry_delay(last_error, attempt)
+            log(f"Warning: arXiv: {last_error}; retrying in {delay:.0f}s...")
+            time.sleep(delay)
+    raise ArxivUnavailable(f"{url.split('?')[0]}: {last_error}")
+
+
+def _xml_root(body):
+    try:
+        return ET.fromstring(body)
+    except ET.ParseError as error:
+        raise _TransientArxivError(f"unparseable response ({error})")
+
+
+def _text(element, tag):
+    return element.findtext(tag) or ""
+
+
+def _parse_atom(body):
+    """(totalResults or None, papers) from an arXiv API answer."""
+    root = _xml_root(body)
+    if root.tag != _ATOM + "feed":
+        raise _TransientArxivError(f"unexpected response <{root.tag}>")
+    papers = []
+    for entry in root.findall(_ATOM + "entry"):
+        ident = _text(entry, _ATOM + "id")
+        # The API reports some failures as HTTP 200 with a fake entry.
+        if "/api/errors" in ident:
+            raise _TransientArxivError(
+                "API error entry: " +
+                _clean_space(_text(entry, _ATOM + "summary"))[:120])
+        arxiv_id = _versioned_id(ident)
+        published = (_parse_utc(_text(entry, _ATOM + "published"))
+                     or _parse_utc(_text(entry, _ATOM + "updated")))
+        papers.append({
+            "title": _clean_space(_text(entry, _ATOM + "title")),
+            "authors": [
+                _clean_space(_text(author, _ATOM + "name"))
+                for author in entry.findall(_ATOM + "author")
+            ],
+            "date": published or _utc_now(),
+            "arxiv_id": arxiv_id,
+            "url": _abs_url(arxiv_id),
+            "abstract": _clean_space(_text(entry, _ATOM + "summary")),
+        })
+    total = root.findtext(_OPENSEARCH + "totalResults")
+    try:
+        total = int(total)
+    except (TypeError, ValueError):
+        total = None
+    return total, papers
+
+
+def _parse_rss(body):
+    """New and cross-listed papers in an arXiv RSS feed (no replacements)."""
+    root = _xml_root(body)
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None:
+        raise _TransientArxivError(f"unexpected response <{root.tag}>")
+    papers = []
+    for item in channel.findall("item"):
+        kind = (_text(item, _ARXIV_NS + "announce_type") or "new").strip()
+        if kind not in ("new", "cross"):
+            continue
+        arxiv_id = _versioned_id(_text(item, "guid") or _text(item, "link"))
+        if not arxiv_id:
+            continue
+        abstract = re.sub(
+            r"^arXiv:\S+\s+Announce Type:\s*\S+\s*(Abstract:)?\s*", "",
+            _text(item, "description").strip())
+        try:
+            date = parsedate_to_datetime(_text(item, "pubDate")).astimezone(
+                timezone.utc)
+        except (TypeError, ValueError):
+            date = _utc_now()
+        papers.append({
+            "title": _clean_space(_text(item, "title")),
+            "authors": [name.strip() for name in
+                        _text(item, _DC + "creator").split(",")
+                        if name.strip()],
+            # RSS has no submission date; this is the announcement date.
+            "date": date,
+            "arxiv_id": arxiv_id,
+            "url": _abs_url(arxiv_id),
+            "abstract": _clean_space(abstract),
+        })
+    return papers
+
+
+def _html_text(fragment):
+    """Text of an HTML fragment: tags dropped, entities decoded."""
+    return _clean_space(html.unescape(re.sub(r"<[^>]+>", " ", fragment)))
+
+
+def _parse_listing(page):
+    """(announcement date, papers) from arXiv's /list/<category>/new page:
+    its "New submissions" and "Cross submissions" (not replacements)."""
+    day = None
+    match = re.search(r"Showing new listings for \w+,\s*(\d{1,2}) (\w+) "
+                      r"(\d{4})", page)
+    if match:
+        months = ("january february march april may june july august "
+                  "september october november december").split()
+        try:
+            day = datetime.datetime(int(match.group(3)),
+                                    months.index(match.group(2).lower()) + 1,
+                                    int(match.group(1)), tzinfo=timezone.utc)
+        except ValueError:
+            day = None
+    date = day or _utc_now()
+    papers = []
+    parts = re.split(r"<h3>\s*(New submissions|Cross submissions|Cross-lists|"
+                     r"Replacement submissions|Replacements)", page)
+    for kind, body in zip(parts[1::2], parts[2::2]):
+        if kind.startswith("Replacement"):
+            continue
+        for item in re.finditer(r"<dt>(.*?)</dt>\s*<dd>(.*?)</dd>", body,
+                                re.DOTALL):
+            ident = re.search(r'/abs/([^"\s]+)"', item.group(1))
+            title = re.search(
+                r"<div class='list-title[^']*'>\s*"
+                r"<span class='descriptor'>Title:</span>(.*?)</div>",
+                item.group(2), re.DOTALL)
+            authors = re.search(r"<div class='list-authors'>(.*?)</div>",
+                                item.group(2), re.DOTALL)
+            abstract = re.search(r"<p class='mathjax'>(.*?)</p>",
+                                 item.group(2), re.DOTALL)
+            if not (ident and title):
+                continue
+            papers.append({
+                "title": _html_text(title.group(1)),
+                "authors": [_html_text(a) for a in
+                            re.findall(r"<a [^>]*>(.*?)</a>",
+                                       authors.group(1) if authors else "",
+                                       re.DOTALL)],
+                "date": date,  # the announcement's date, as RSS gives
+                "arxiv_id": ident.group(1),
+                "url": _abs_url(ident.group(1)),
+                "abstract": _html_text(abstract.group(1)) if abstract else "",
+            })
+    return day, papers
+
+
+def _fetch_all_pages(cfg, endpoint, search_query):
+    """All papers for a query from one endpoint, checked for completeness.
+
+    arXiv sometimes returns a short or empty page in the middle of a result
+    set, so a page is retried until it matches the server's own total.
+    """
+    papers, seen, start, total = [], set(), 0, None
+    while total is None or start < total:
+        url = endpoint + "?" + urlencode({
+            "search_query": search_query,
+            "sortBy": "submittedDate",
+            "sortOrder": "ascending",
+            "start": start,
+            "max_results": ARXIV_PAGE_SIZE,
+        })
+        for page_attempt in range(3):
+            total, page = _arxiv_get(cfg, url, "application/atom+xml",
+                                     _parse_atom)
+            if total is None:
+                raise ArxivUnavailable(f"{endpoint}: no totalResults")
+            expected = max(0, min(ARXIV_PAGE_SIZE, total - start))
+            if len(page) >= expected:
+                break
+            log(f"Warning: arXiv: short page ({len(page)} of {expected} at "
+                f"offset {start}); retrying...")
+            time.sleep(10 * (page_attempt + 1))
+        else:
+            raise ArxivUnavailable(
+                f"{endpoint}: page at offset {start} stayed short")
+        for paper in page:
+            key = _paper_key(paper["arxiv_id"])
+            if key not in seen:
+                seen.add(key)
+                papers.append(paper)
+        if not page:
+            break
+        start += len(page)
+    return papers
+
+
+def fetch_api_query(cfg, search_query):
+    """Complete results for a query, trying each endpoint in turn."""
+    problems = []
+    for endpoint in ARXIV_API_ENDPOINTS:
+        try:
+            return _fetch_all_pages(cfg, endpoint, search_query)
+        except ArxivUnavailable as error:
+            log(f"Warning: {error}")
+            problems.append(str(error))
+    raise ArxivUnavailable("; ".join(problems))
+
+
+def fetch_rss_latest(cfg):
+    """Papers (new + cross-lists) in arXiv's latest announcement.
+
+    Returns None when no feed could be read, [] when the feed is empty
+    (weekends and holidays have no announcement).
+    """
+    result = None
+    joined = "+".join(cfg.arxiv_categories)
+    for template in ARXIV_RSS_ENDPOINTS:
+        url = template.format(categories=joined)
+        try:
+            papers = _arxiv_get(cfg, url, "application/rss+xml", _parse_rss)
+        except ArxivUnavailable as error:
+            log(f"Warning: RSS: {error}")
+            continue
+        if not papers:
+            log(f"RSS feed is empty: {url}")
+            result = []
+            continue
+        log(f"RSS: the latest announcement lists {len(papers)} new and "
+            "cross-listed papers")
+        return papers
+    return result
+
+
+def fetch_listing_latest(cfg):
+    """The latest announcement from the listing pages: for when the RSS
+    feed is down or empty.  None if no page could be read."""
+    papers, seen, any_read = [], set(), False
+    for category in cfg.arxiv_categories:
+        url = ARXIV_LISTING_URL.format(category=category)
+        try:
+            page = _arxiv_get(cfg, url, "text/html",
+                              lambda body: body.decode("utf-8", "replace"))
+        except ArxivUnavailable as error:
+            log(f"Warning: listing page: {error}")
+            continue
+        day, found = _parse_listing(page)
+        if not found:
+            log(f"Warning: listing page: no papers found on {url}")
+            continue
+        any_read = True
+        when = f"{day:%A %d %B}" if day else "latest"
+        log(f"Listing page: the {when} announcement for {category} lists "
+            f"{len(found)} new and cross-listed papers")
+        for paper in found:
+            key = _paper_key(paper["arxiv_id"])
+            if key not in seen:
+                seen.add(key)
+                papers.append(paper)
+    return papers if any_read else None
+
+
+def _date_range(start, end):
+    return f"submittedDate:[{start:%Y%m%d%H%M} TO {end:%Y%m%d%H%M}]"
+
+
+def _category_query(cfg):
+    terms = [f"cat:{category}" for category in cfg.arxiv_categories]
+    return terms[0] if len(terms) == 1 else "(" + " OR ".join(terms) + ")"
+
+
+# --------------------------------------------------------------------------
+# Papers already reported
+# --------------------------------------------------------------------------
+
+
+def load_seen():
+    """Ids earlier digests listed, as (topic papers, watched authors)."""
+    data = _load_json(SEEN_PATH, {})
+    if not isinstance(data, dict):
+        data = {}
+    return set(data.get("topics", [])), set(data.get("watched", []))
+
+
+def save_seen(topics, watched):
+    _atomic_json_write(SEEN_PATH, {"topics": sorted(topics),
+                                   "watched": sorted(watched)})
+
+
+# --------------------------------------------------------------------------
+# Watched authors
+# --------------------------------------------------------------------------
+
+
+def _normalize_author_name(name):
+    text = unicodedata.normalize("NFKD", name).encode("ascii",
+                                                      "ignore").decode()
+    return " ".join("".join(char if char.isalnum() else " "
+                            for char in text.lower()).split())
+
+
+def _author_matches(configured_name, actual_name):
+    configured = _normalize_author_name(configured_name).split()
+    actual = _normalize_author_name(actual_name).split()
+    if not configured or not actual or configured == actual:
+        return bool(configured and configured == actual)
+    if configured[-1] != actual[-1]:
+        return False
+    configured_initials = [part[0] for part in configured[:-1] if part]
+    actual_initials = [part[0] for part in actual[:-1] if part]
+    return bool(configured_initials
+                and all(initial in actual_initials
+                        for initial in configured_initials))
+
+
+def _matching_author(cfg, paper):
+    for watched in cfg.watched_authors:
+        if any(_author_matches(watched, name) for name in paper["authors"]):
+            return watched
+    return None
+
+
+# --------------------------------------------------------------------------
+# The AI service (OpenAI or Anthropic)
+# --------------------------------------------------------------------------
+
+
+def _use_system_certificates():
+    """Trust what the operating system trusts.  Offices that inspect web
+    traffic install their own certificate there, which Python's bundled
+    list does not know about."""
+    try:
+        import truststore
+        truststore.inject_into_ssl()
+    except Exception:  # optional: the default certificates usually work
+        pass
+
+
+def get_api_key(cfg):
+    """The key for the service in use: its environment variable if set
+    (OPENAI_API_KEY or ANTHROPIC_API_KEY), else the system's credential
+    store (Windows Credential Manager, macOS Keychain, Secret Service)."""
+    provider = PROVIDERS[cfg.provider]
+    key = os.environ.get(provider["env"], "").strip()
+    if key:
+        return key
+    try:
+        import keyring
+        return (keyring.get_password(KEYRING_SERVICE,
+                                     provider["keyring_user"])
+                or "").strip() or None
+    except Exception as error:
+        log(f"Warning: could not read the credential store ({error}).")
+        return None
+
+
+def _store_api_key(cfg, key):
+    """(stored?, explanation)"""
+    provider = PROVIDERS[cfg.provider]
+    try:
+        import keyring
+        keyring.set_password(KEYRING_SERVICE, provider["keyring_user"], key)
+        return True, "Saved in this computer's credential store."
+    except Exception as error:
+        return False, (
+            f"Could not save the key in the credential store ({error}).\n"
+            f"Set the environment variable {provider['env']} instead; "
+            "arXiver reads that first.")
+
+
+def _ai_call(cfg, key, method, path, payload=None, beta=None):
+    """One request to the service in use; the decoded JSON answer."""
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json",
+               "User-Agent": f"{APP}/{VERSION}"}
+    if cfg.provider == "anthropic":
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = ANTHROPIC_API_VERSION
+        if beta:
+            headers["anthropic-beta"] = beta
+    else:
+        headers["Authorization"] = f"Bearer {key}"
+    request = Request(
+        cfg.base_url + path,
+        data=(json.dumps(payload).encode("utf-8")
+              if payload is not None else None),
+        method=method, headers=headers)
+    try:
+        with urlopen(request, timeout=AI_TIMEOUT_SECONDS) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        code, message = None, error.reason
+        try:
+            detail = json.loads(error.read().decode("utf-8", "replace"))
+            problem = detail["error"]
+            code = (problem.get("code")
+                    or (problem.get("details") or {}).get("error_code")
+                    or problem.get("type"))
+            message = problem.get("message") or message
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            pass
+        retry_after = None
+        try:
+            retry_after = float(error.headers.get("Retry-After"))
+        except (TypeError, ValueError, AttributeError):
+            pass
+        raise _AIHTTPError(error.code, code, _clean_space(message),
+                           retry_after) from None
+
+
+def check_key(cfg, key):
+    """'ok', 'rejected', 'model' (key fine, model unknown) or 'unknown'
+    (could not tell), with a line of explanation."""
+    try:
+        _ai_call(cfg, key, "GET", "/models/" + quote(cfg.model, safe=""))
+        return "ok", ""
+    except _AIHTTPError as error:
+        if error.status in (401, 403):
+            return "rejected", error.message
+        if error.status == 404:
+            return "model", error.message
+        return "unknown", str(error)
+    except (URLError, OSError, ValueError) as error:
+        return "unknown", str(error)
+
+
+# Set once Anthropic has turned down a request that asked for fallbacks,
+# so the rest of the run goes without them.
+_fallbacks_refused = threading.Event()
+
+
+def _wants_fallbacks(cfg):
+    return (cfg.provider == "anthropic"
+            and cfg.model.startswith(ANTHROPIC_FALLBACK_MODELS)
+            and not _fallbacks_refused.is_set())
+
+
+def _classification_request(cfg, paper, fallbacks=False):
+    """(path, payload, beta header or None) for one paper."""
+    question = (f"Title: {paper['title']}\n\n"
+                f"Abstract: {paper['abstract']}")
+    if cfg.provider == "anthropic":
+        payload = {
+            "model": cfg.model,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            # The instructions are the same for every paper; marking them
+            # lets Anthropic bill repeats at its lower cached rate when
+            # they are long enough to qualify.
+            "system": [{"type": "text", "text": cfg.system_prompt,
+                        "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": question}],
+        }
+        if cfg.effort:
+            payload["output_config"] = {"effort": cfg.effort}
+        if fallbacks:
+            payload["fallbacks"] = "default"
+        return ("/messages", payload,
+                ANTHROPIC_FALLBACK_BETA if fallbacks else None)
+    return ("/chat/completions", {
+        "model": cfg.model,
+        "messages": [{"role": "system", "content": cfg.system_prompt},
+                     {"role": "user", "content": question}],
+    }, None)
+
+
+def _answer_text(cfg, answer, paper):
+    """The model's text in a successful response, or None when it holds
+    no usable answer (the reason is logged)."""
+    if cfg.provider != "anthropic":
+        return (answer["choices"][0]["message"].get("content")
+                or "").strip() or None
+    reason = answer.get("stop_reason")
+    if reason == "refusal":
+        category = (answer.get("stop_details") or {}).get("category")
+        log(f"Warning: the model declined to classify {paper['arxiv_id']}"
+            + (f" ({category})." if category else "."))
+        return None
+    if reason == "max_tokens":
+        log(f"Warning: the answer for {paper['arxiv_id']} was cut off "
+            "before it was complete.")
+        return None
+    return "".join(block.get("text", "") for block in answer["content"]
+                   if block.get("type") == "text").strip() or None
+
+
+def classify_paper(cfg, key, paper, stop):
+    """The model's two-line answer for PAPER, or None if it could not be
+    obtained.  Raises FatalAIError when no paper can succeed."""
+    who = cfg.provider_label
+    fallbacks = _wants_fallbacks(cfg)
+    path, payload, beta = _classification_request(cfg, paper, fallbacks)
+    for attempt in range(AI_ATTEMPTS):
+        if stop.is_set():
+            return None
+        delay = 10 * (2**attempt)
+        try:
+            answer = _ai_call(cfg, key, "POST", path, payload, beta)
+            return _answer_text(cfg, answer, paper)
+        except _AIHTTPError as error:
+            if error.status in (401, 403):
+                raise FatalAIError(
+                    f"{who} rejected the API key: {error.message}")
+            if error.status == 404:
+                raise FatalAIError(
+                    f"{who} does not know the model {cfg.model!r} (see "
+                    f"[{cfg.provider}] in config.toml): {error.message}")
+            if (error.status == 402
+                    or (error.status == 429 and error.code in (
+                        "insufficient_quota", "billing_error",
+                        "enforced_spend_limit_reached"))):
+                raise FatalAIError(
+                    f"The {who} account is out of credit or at its "
+                    f"spending limit: {error.message}")
+            if error.status == 400 and cfg.provider == "anthropic":
+                if fallbacks:
+                    # Most likely the account cannot use fallbacks; they
+                    # are a nicety, so carry on without.
+                    _fallbacks_refused.set()
+                    return classify_paper(cfg, key, paper, stop)
+                # Nothing about one paper makes a request invalid, so
+                # every other paper would fail the same way.
+                raise FatalAIError(
+                    f"{who} did not accept the request (see [anthropic] "
+                    f"in config.toml): {error.message}")
+            if error.status not in (408, 409, 429) and error.status < 500:
+                log(f"Warning: {who} refused {paper['arxiv_id']}: {error}")
+                return None
+            problem = error
+            if error.retry_after:
+                delay = max(1.0, min(error.retry_after, 120.0))
+        except (URLError, OSError) as error:
+            problem = error
+        except (ValueError, KeyError, IndexError, TypeError,
+                AttributeError) as error:
+            problem = f"unexpected answer ({error})"
+        if attempt + 1 < AI_ATTEMPTS:
+            log(f"Warning: {who}: {problem}; retrying {paper['arxiv_id']} "
+                f"in {delay:.0f}s...")
+            stop.wait(delay)
+    return None
+
+
+def _cached_analysis(cfg, cache, paper):
+    cached = cache.get(paper["arxiv_id"])
+    if (isinstance(cached, dict)
+            and cached.get("prompt_hash") == cfg.prompt_hash
+            and cached.get("analysis")):
+        return cached["analysis"]
+    return None
+
+
+def classify_all(cfg, key, cache, papers):
+    """{arxiv_id: analysis or None}, a few papers at a time.
+
+    The cache is saved as results come in, so a run that is interrupted or
+    hits a fatal error does not pay for the same papers twice.
+    """
+    results, todo = {}, []
+    for paper in papers:
+        cached = _cached_analysis(cfg, cache, paper)
+        if cached:
+            results[paper["arxiv_id"]] = cached
+        else:
+            todo.append(paper)
+    if len(todo) < len(papers):
+        log(f"{len(papers) - len(todo)} papers were classified in an "
+            "earlier run; reusing those.")
+    stop = threading.Event()
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=cfg.parallel_requests)
+    futures = {pool.submit(classify_paper, cfg, key, paper, stop): paper
+               for paper in todo}
+    try:
+        for done, future in enumerate(
+                concurrent.futures.as_completed(futures), 1):
+            paper = futures[future]
+            analysis = future.result()
+            results[paper["arxiv_id"]] = analysis
+            if analysis:
+                cache[paper["arxiv_id"]] = {
+                    "analysis": analysis,
+                    "model": cfg.model,
+                    "prompt_hash": cfg.prompt_hash,
+                    "cached_at": _utc_now().isoformat(),
+                }
+            if done % 25 == 0 or done == len(todo):
+                log(f"  classified {done} of {len(todo)}")
+                _atomic_json_write(CACHE_PATH, cache)
+    except BaseException:
+        stop.set()
+        for future in futures:
+            future.cancel()
+        _atomic_json_write(CACHE_PATH, cache)
+        raise
+    finally:
+        pool.shutdown(wait=True)
+    return results
+
+
+def _prune_cache(cache):
+    cutoff = _utc_now() - timedelta(days=CACHE_KEEP_DAYS)
+    for arxiv_id in [k for k, v in cache.items()
+                     if not isinstance(v, dict)
+                     or (_parse_utc(v.get("cached_at")) or cutoff) < cutoff]:
+        del cache[arxiv_id]
+
+
+def _norm_label(text):
+    return " ".join(re.sub(r"[^A-Z0-9]+", " ", str(text).upper()).split())
+
+
+def category_of(analysis, names):
+    """The category named on the first line of the model's answer."""
+    first = next((line for line in analysis.splitlines() if line.strip()),
+                 "")
+    label = _norm_label(first)
+    candidates = [label, re.sub(r"^(CATEGORY\s+|LINE\s+1\s+|\d+\s+)+", "",
+                                label)]
+    # Longest first, so "TRAPPED ION QUDITS" is not taken for "TRAPPED ION".
+    for name in sorted(names, key=lambda n: len(_norm_label(n)),
+                       reverse=True):
+        if any(c.startswith(_norm_label(name)) for c in candidates):
+            return name
+    return None
+
+
+def _analysis_body(paper):
+    """The model's summary: its answer without the category line."""
+    lines = [line.strip() for line in paper.get("analysis", "").splitlines()
+             if line.strip()]
+    return " ".join(lines[1:])
+
+
+# --------------------------------------------------------------------------
+# Output: HTML
+# --------------------------------------------------------------------------
+
+_CSS = """
+:root { color-scheme: light dark; --bg: #faf9f6; --card: #ffffff;
+  --fg: #1d1c1a; --muted: #68645d; --line: #e4e0d8; --accent: #a51d1d;
+  --soft: #f3efe7; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #171614; --card: #1f1e1b; --fg: #ece8e1; --muted: #a09a90;
+    --line: #34322d; --accent: #f08c7d; --soft: #26241f; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 52rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header h1 { font: 600 1.7rem/1.25 Georgia, "Iowan Old Style", serif;
+  margin: 0 0 .3rem; }
+header p { margin: .15rem 0; color: var(--muted); font-size: .92rem; }
+.warning { background: var(--soft); border-left: 3px solid var(--accent);
+  padding: .5rem .8rem; margin: .8rem 0; font-size: .92rem; }
+nav { display: flex; flex-wrap: wrap; gap: .45rem; margin: 1.3rem 0 .5rem; }
+nav a { border: 1px solid var(--line); border-radius: 999px;
+  padding: .2rem .75rem; font-size: .88rem; color: var(--fg);
+  background: var(--card); }
+nav a b { color: var(--accent); margin-left: .3rem; }
+details.section { margin-top: 1.6rem; }
+details.section > summary { cursor: pointer; padding: .35rem 0;
+  border-bottom: 2px solid var(--line); }
+details.section > summary h2 { display: inline; margin: 0;
+  font: 600 1.2rem/1.3 Georgia, "Iowan Old Style", serif; }
+.count { color: var(--muted); font-weight: 400; font-size: .95rem;
+  margin-left: .4rem; }
+.empty { color: var(--muted); font-size: .92rem; margin: .7rem 0; }
+.paper { background: var(--card); border: 1px solid var(--line);
+  border-radius: 8px; padding: .85rem 1rem; margin: .8rem 0; }
+.paper h3 { margin: 0 0 .25rem; font-size: 1.02rem; line-height: 1.35; }
+.paper h3 a { color: var(--fg); }
+.paper p { margin: .3rem 0; }
+.badge { display: inline-block; background: var(--accent); color: var(--bg);
+  border-radius: 4px; padding: 0 .45rem; font-size: .8rem; font-weight: 600; }
+.meta, .links { color: var(--muted); font-size: .86rem; }
+.summary { font-size: .96rem; }
+details.abstract > summary { cursor: pointer; color: var(--muted);
+  font-size: .86rem; }
+details.abstract p { font-size: .92rem; border-left: 2px solid var(--line);
+  padding-left: .8rem; }
+ul.digests { list-style: none; padding: 0; }
+ul.digests li { padding: .55rem 0; border-bottom: 1px solid var(--line); }
+ul.digests span { color: var(--muted); font-size: .9rem; margin-left: .6rem; }
+footer { margin-top: 3rem; color: var(--muted); font-size: .82rem; }
+"""
+
+
+def _h(text):
+    return html.escape(str(text), quote=True)
+
+
+def _page(title, body):
+    return ("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"
+            "<meta charset=\"utf-8\">\n"
+            "<meta name=\"viewport\" content=\"width=device-width, "
+            "initial-scale=1\">\n"
+            f"<title>{_h(title)}</title>\n<style>{_CSS}</style>\n</head>\n"
+            f"<body>\n<main>\n{body}\n</main>\n</body>\n</html>\n")
+
+
+def _paper_html(paper, watched_name=None):
+    authors = paper["authors"]
+    shown = ", ".join(authors[:12])
+    if len(authors) > 12:
+        shown += f" and {len(authors) - 12} more"
+    url = paper["url"]
+    out = ['<article class="paper">']
+    if watched_name:
+        out.append(f'<p><span class="badge">{_h(watched_name)}</span></p>')
+    out.append(f'<h3><a href="{_h(url)}">{_h(paper["title"])}</a></h3>')
+    out.append(f'<p class="meta">{_h(shown or "Unknown authors")}</p>')
+    summary = _analysis_body(paper)
+    if summary:
+        out.append(f'<p class="summary">{_h(summary)}</p>')
+    if paper["abstract"]:
+        out.append('<details class="abstract"><summary>Abstract</summary>'
+                   f'<p>{_h(paper["abstract"])}</p></details>')
+    out.append(f'<p class="links"><a href="{_h(url.replace("/abs/", "/pdf/"))}'
+               f'">PDF</a> &middot; <a href="{_h(url)}">arXiv:'
+               f'{_h(paper["arxiv_id"])}</a> &middot; '
+               f'{paper["date"]:%Y-%m-%d}</p>')
+    out.append("</article>")
+    return "\n".join(out)
+
+
+def _section_html(anchor, heading, papers, collapsed, watched=False):
+    out = [f'<details class="section" id="{anchor}"'
+           f'{"" if collapsed else " open"}>',
+           f'<summary><h2>{_h(heading)}</h2>'
+           f'<span class="count">{len(papers)}</span></summary>']
+    if not papers:
+        out.append('<p class="empty">Nothing new here.</p>')
+    for paper in papers:
+        out.append(_paper_html(
+            paper, paper.get("watched_name") if watched else None))
+    out.append("</details>")
+    return "\n".join(out)
+
+
+def build_html(cfg, digest):
+    sections = []
+    if cfg.watched_authors:
+        sections.append((cfg.watched_heading, digest["watched"], False,
+                         True))
+    for category in cfg.categories:
+        sections.append((category["heading"],
+                         digest["buckets"][category["name"]],
+                         category["collapsed"], False))
+    if digest["unclassified"]:
+        sections.append(("Unclassified (the analysis failed)",
+                         digest["unclassified"], False, False))
+    total = digest["total"]
+    out = ["<header>", f"<h1>{_h(cfg.title)}</h1>",
+           f"<p>{digest['now']:%A %d %B %Y}, {digest['now']:%H:%M} UTC"
+           + (f" &middot; {_h(cfg.name)}" if cfg.name else "") + "</p>",
+           f"<p>{total} new paper{'' if total == 1 else 's'}. "
+           f"{_h(digest['coverage'])}</p>"]
+    out += [f'<p class="warning">{_h(w)}</p>' for w in digest["warnings"]]
+    out.append("</header>")
+    out.append("<nav>" + "".join(
+        f'<a href="#s{i}">{_h(heading)}<b>{len(papers)}</b></a>'
+        for i, (heading, papers, _, _) in enumerate(sections, 1)) + "</nav>")
+    for i, (heading, papers, collapsed, watched) in enumerate(sections, 1):
+        out.append(_section_html(f"s{i}", heading, papers, collapsed,
+                                 watched))
+    out.append(f'<footer>Made by {APP} with {_h(cfg.model)}. '
+               '<a href="index.html">All digests</a></footer>')
+    return _page(f"{cfg.title} - {digest['now']:%Y-%m-%d}", "\n".join(out))
+
+
+def build_index(cfg, state):
+    rows = []
+    for item in reversed(state.get("digests", [])):
+        if not (SUMMARY_DIR / str(item.get("file", ""))).exists():
+            continue
+        when = _parse_utc(item.get("date"))
+        label = f"{when:%A %d %B %Y}" if when else item["file"]
+        detail = f"{item.get('total', 0)} papers"
+        if item.get("watched"):
+            detail += f", {item['watched']} by authors you follow"
+        rows.append(f'<li><a href="{_h(item["file"])}">{_h(label)}</a>'
+                    f"<span>{_h(detail)}</span></li>")
+    body = (f"<header><h1>{_h(cfg.title)}</h1><p>All digests, newest "
+            "first.</p></header>\n<ul class=\"digests\">\n"
+            + ("\n".join(rows) or "<li>No digests yet.</li>") + "\n</ul>")
+    return _page(cfg.title, body)
+
+
+# --------------------------------------------------------------------------
+# Output: Org
+# --------------------------------------------------------------------------
+
+
+def _paper_org(paper, watched_name=None):
+    first_author = (paper["authors"][0].split()[-1]
+                    if paper["authors"] else "Unknown")
+    if watched_name:
+        heading = f"*** {watched_name}: {paper['title']}\n"
+    else:
+        heading = f"*** {first_author} et al. - {paper['title']}\n"
+    url = paper["url"]
+    text = heading
+    text += ":PROPERTIES:\n"
+    text += f":PDF: [[{url.replace('/abs/', '/pdf/')}][Link to paper PDF.]]\n"
+    text += f":URL: [[{url}][Link to arXiv post.]]\n"
+    text += f":ARXIV_ID: {paper['arxiv_id']}\n"
+    text += f":SUBMITTED: {paper['date']:%Y-%m-%d %H:%M}\n"
+    text += f":AUTHORS: {', '.join(paper['authors'])}\n"
+    text += f":TITLE: {paper['title']}\n"
+    text += ":END:\n"
+    summary = _analysis_body(paper)
+    if summary:
+        text += f"**** Analysis\n{summary}\n"
+    text += f"**** Abstract\n{paper['abstract']}\n\n"
+    return text
+
+
+def build_org(cfg, digest):
+    out = [f"#+TITLE: {cfg.title}\n"]
+    if cfg.name:
+        out.append(f"#+AUTHOR: {cfg.name}\n")
+    out.append(f"#+DATE: {digest['now']:%Y-%m-%d}\n\n")
+    out.append(f"{digest['coverage']}\n")
+    out += [f"- Warning: {warning}\n" for warning in digest["warnings"]]
+    if cfg.watched_authors:
+        out.append(f"\n* {cfg.watched_heading} "
+                   f"({len(digest['watched'])})\n")
+        out += [_paper_org(paper, paper.get("watched_name"))
+                for paper in digest["watched"]]
+    out.append(f"\n* New papers ({digest['total']} total)\n")
+    for category in cfg.categories:
+        papers = digest["buckets"][category["name"]]
+        out.append(f"** {category['heading']} ({len(papers)})\n")
+        out += [_paper_org(paper) for paper in papers]
+    if digest["unclassified"]:
+        out.append("** Unclassified - analysis failed "
+                   f"({len(digest['unclassified'])})\n")
+        out += [_paper_org(paper) for paper in digest["unclassified"]]
+    return "".join(out)
+
+
+def _digest_stem(now):
+    """summaries/arXiver_YYYYMMDD, or _2, _3... if that day has one.
+
+    An existing digest is never overwritten: a second run on the same day
+    only ever adds the papers the first one did not have.
+    """
+    base = f"arXiver_{now:%Y%m%d}"
+    stem, number = base, 2
+    while any((SUMMARY_DIR / f"{stem}.{ext}").exists()
+              for ext in ("html", "org")):
+        stem, number = f"{base}_{number}", number + 1
+    return stem
+
+
+def write_digest(cfg, state, digest):
+    """Write the digest file(s) and the index; return the one to open."""
+    SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
+    stem = _digest_stem(digest["now"])
+    written = []
+    if cfg.format in ("html", "both"):
+        path = SUMMARY_DIR / f"{stem}.html"
+        _atomic_write(path, build_html(cfg, digest), mode=0o644)
+        written.append(path)
+    if cfg.format in ("org", "both"):
+        path = SUMMARY_DIR / f"{stem}.org"
+        _atomic_write(path, build_org(cfg, digest), mode=0o644)
+        written.append(path)
+    digests = [d for d in state.get("digests", []) if isinstance(d, dict)]
+    digests.append({
+        "file": written[0].name,
+        "date": digest["now"].isoformat(),
+        "total": digest["total"],
+        "watched": len(digest["watched"]),
+    })
+    state["digests"] = digests[-500:]
+    _atomic_write(SUMMARY_DIR / "index.html", build_index(cfg, state),
+                  mode=0o644)
+    return written
+
+
+# --------------------------------------------------------------------------
+# Desktop notifications (scheduled runs only)
+# --------------------------------------------------------------------------
+
+
+def _desktop_notify(message):
+    try:
+        if sys.platform == "win32":
+            script = (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "Add-Type -AssemblyName System.Drawing;"
+                "$n = New-Object System.Windows.Forms.NotifyIcon;"
+                "$n.Icon = [System.Drawing.SystemIcons]::Information;"
+                "$n.Visible = $true;"
+                "$n.ShowBalloonTip(10000, 'arXiver', $env:ARXIVER_NOTE, "
+                "'Info');"
+                "Start-Sleep -Seconds 8; $n.Dispose()")
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive",
+                 "-WindowStyle", "Hidden", "-Command", script],
+                env={**os.environ, "ARXIVER_NOTE": message}, timeout=40,
+                check=False, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000)  # CREATE_NO_WINDOW
+        elif sys.platform == "darwin":
+            escaped = message.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{escaped}" '
+                 f'with title "{APP}"'],
+                timeout=15, check=False, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(["notify-send", f"--app-name={APP}", APP,
+                            message], timeout=10, check=False,
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+
+def _notify(state, slot, kind, message, scheduled):
+    """Desktop notification, at most once per scheduled slot and kind.
+    A run started by hand already shows its messages in the window."""
+    if not scheduled:
+        return
+    marker = f"{slot.isoformat()}:{kind}"
+    if state.get("notified") == marker:
+        return
+    state["notified"] = marker
+    _desktop_notify(message)
+
+
+# --------------------------------------------------------------------------
+# One run
+# --------------------------------------------------------------------------
+
+
+def run(cfg, args, state, scheduled):
+    now = _utc_now()
+    slot = latest_slot(now, cfg.schedule_hour)
+    last_success = _parse_utc(state.get("last_success"))
+    seen_topics, seen_watched = load_seen()
+    lookback = timedelta(days=cfg.lookback_days)
+
+    # Papers submitted before report_from are noted as seen, not reported:
+    # only the first run uses this, to start from "recent" instead of from
+    # the whole lookback window.
+    report_from = None
+    if args.since:
+        window_start = args.since
+        coverage = (f"Papers submitted {window_start:%Y-%m-%d} to "
+                    f"{now:%Y-%m-%d} (UTC) that no earlier digest lists.")
+    elif last_success is None and not seen_topics:
+        report_from = now - timedelta(days=cfg.first_run_days)
+        window_start = min(now - lookback, report_from)
+        coverage = (f"First run: papers submitted in the last "
+                    f"{cfg.first_run_days} days, plus arXiv's latest "
+                    "announcement.")
+    else:
+        window_start = max((last_success or now) - lookback,
+                           now - timedelta(days=cfg.max_catchup_days))
+        coverage = (f"Papers submitted {window_start:%Y-%m-%d} to "
+                    f"{now:%Y-%m-%d} (UTC) that no earlier digest lists.")
+
+    if last_success:
+        log(f"Last successful run: {last_success:%Y-%m-%d %H:%M} UTC "
+            f"({_ago(last_success, now)})")
+    else:
+        log("Last successful run: never")
+    log(f"Window: submitted {window_start:%Y-%m-%d %H:%M} to "
+        f"{now:%Y-%m-%d %H:%M} UTC, minus papers in earlier digests")
+    if report_from:
+        log(f"First run: reporting the last {cfg.first_run_days} days and "
+            "the latest announcement only.")
+
+    if not wait_for_network(600 if scheduled else 20):
+        _notify(state, slot, "network",
+                "No network: will try again next hour.", scheduled)
+        return EX_TEMPFAIL
+
+    key = None
+    if not args.dry_run:
+        who = cfg.provider_label
+        key = get_api_key(cfg)
+        if not key and not scheduled and _interactive():
+            log(f"There is no {who} API key yet.")
+            key = setup_key(cfg)
+        if not key:
+            log(f"Error: no {who} API key. Start arXiver and choose "
+                f"\"Enter or change the {who} API key\".")
+            _notify(state, slot, "ai", f"No {who} API key is stored.",
+                    scheduled)
+            return EX_FAILED
+        verdict, detail = check_key(cfg, key)
+        if verdict == "rejected":
+            log(f"Error: {who} rejected the API key ({detail}). Enter a "
+                "new one from the arXiver menu.")
+            _notify(state, slot, "ai", f"{who} rejected the API key.",
+                    scheduled)
+            return EX_FAILED
+        if verdict == "model":
+            log(f"Error: {who} does not know the model {cfg.model!r}; "
+                f"check [{cfg.provider}] in config.toml.")
+            _notify(state, slot, "ai",
+                    f"Unknown {who} model {cfg.model}.", scheduled)
+            return EX_FAILED
+
+    complete = True
+    warnings = []
+    log(f"{len(seen_topics)} papers are in earlier digests.")
+
+    # Topic search -------------------------------------------------------
+    log("")
+    log(f"Searching {', '.join(cfg.arxiv_categories)}...")
+    try:
+        api_papers = fetch_api_query(
+            cfg, f"{_category_query(cfg)} AND "
+            f"{_date_range(window_start, now)}")
+    except ArxivUnavailable as error:
+        api_papers, complete = [], False
+        warnings.append(f"The arXiv search was unavailable ({error}); this "
+                        "digest holds the latest announcement only.")
+    api_keys = {_paper_key(p["arxiv_id"]) for p in api_papers}
+    new_papers = [p for p in api_papers
+                  if _paper_key(p["arxiv_id"]) not in seen_topics]
+    log(f"Search: {len(api_papers)} papers in the window, "
+        f"{len(new_papers)} not reported before.")
+
+    # Cross-check against the latest announcement -------------------------
+    latest = fetch_rss_latest(cfg)
+    if not latest:
+        # The feed failed or was empty: read the latest announcement from
+        # the listing page.  If everything on it was already reported, no
+        # announcement came since (arXiv skips holidays), so this run is
+        # not missing anything.
+        latest = fetch_listing_latest(cfg)
+    latest_keys = {_paper_key(p["arxiv_id"]) for p in latest or []}
+    latest_covered = False
+    if latest:
+        missing = [p for p in latest
+                   if _paper_key(p["arxiv_id"]) not in seen_topics
+                   and _paper_key(p["arxiv_id"]) not in api_keys]
+        latest_covered = not missing
+        if missing:
+            # Usually papers held in moderation, announced long after their
+            # submission date and so outside any date window.
+            log(f"Latest announcement: added {len(missing)} papers the "
+                "search window did not contain.")
+            new_papers += missing
+
+    expected = (last_success is None
+                or announcement_between(last_success, now))
+    if not new_papers and expected and not latest_covered:
+        log("Warning: arXiv announced papers since the last successful "
+            "run, but nothing new came back. Writing nothing; the next "
+            "run will look again.")
+        if not args.dry_run:
+            _notify(state, slot, "empty",
+                    "No new papers found although arXiv announced some. "
+                    "Will try again next hour.", scheduled)
+        return EX_TEMPFAIL
+
+    baseline_topics, baseline_watched = set(), set()
+    if report_from:
+        kept = []
+        for paper in new_papers:
+            paper_key = _paper_key(paper["arxiv_id"])
+            if paper["date"] >= report_from or paper_key in latest_keys:
+                kept.append(paper)
+            else:
+                baseline_topics.add(paper_key)
+        new_papers = kept
+        log(f"First run: {len(new_papers)} recent papers to report, "
+            f"{len(baseline_topics)} older ones noted as already seen.")
+
+    # Watched authors -----------------------------------------------------
+    watched_papers = []
+    if cfg.watched_authors:
+        log("")
+        log("Searching for papers by authors you follow...")
+        query = ("(" + " OR ".join(f'au:"{name}"'
+                                   for name in cfg.watched_authors) +
+                 f") AND {_date_range(window_start, now)}")
+        try:
+            for paper in fetch_api_query(cfg, query):
+                paper_key = _paper_key(paper["arxiv_id"])
+                if paper_key in seen_watched:
+                    continue
+                paper["watched_name"] = _matching_author(cfg, paper)
+                if not paper["watched_name"]:
+                    continue
+                if (report_from and paper["date"] < report_from
+                        and paper_key not in latest_keys):
+                    baseline_watched.add(paper_key)
+                    continue
+                log(f"  {paper['watched_name']}: {paper['title'][:60]}")
+                watched_papers.append(paper)
+        except ArxivUnavailable as error:
+            complete = False
+            warnings.append(f"The search for authors you follow was "
+                            f"unavailable ({error}); the next run repeats "
+                            "it.")
+        log(f"{len(watched_papers)} new "
+            f"paper{'' if len(watched_papers) == 1 else 's'} by authors "
+            "you follow.")
+
+    if args.dry_run:
+        log("")
+        log(f"[dry run] {len(new_papers)} new papers, "
+            f"{len(watched_papers)} by authors you follow, "
+            f"complete={complete}. Nothing written.")
+        for paper in new_papers[:15]:
+            log(f"  {paper['arxiv_id']:<16} {paper['title'][:70]}")
+        for warning in warnings:
+            log(f"  Warning: {warning}")
+        return EX_OK
+
+    def remember(papers, watched):
+        save_seen(
+            seen_topics | baseline_topics
+            | {_paper_key(p["arxiv_id"]) for p in papers},
+            seen_watched | baseline_watched
+            | {_paper_key(p["arxiv_id"]) for p in watched})
+
+    if not new_papers and not watched_papers:
+        log("Nothing new since the last run.")
+        if complete:
+            remember([], [])
+            state["last_success"] = now.isoformat()
+            return EX_OK
+        return EX_TEMPFAIL
+
+    # Classification ------------------------------------------------------
+    log("")
+    log(f"Classifying {len(new_papers)} papers with {cfg.model} "
+        f"({cfg.provider_label}), {cfg.parallel_requests} at a time...")
+    cache = _load_json(CACHE_PATH, {})
+    if not isinstance(cache, dict):
+        cache = {}
+    try:
+        analyses = classify_all(cfg, key, cache, new_papers)
+    except FatalAIError as error:
+        log(f"Error: {error}")
+        _notify(state, slot, "ai", str(error), scheduled)
+        return EX_FAILED
+    _prune_cache(cache)
+    _atomic_json_write(CACHE_PATH, cache)
+
+    names = [category["name"] for category in cfg.categories]
+    buckets = {name: [] for name in names}
+    unclassified = []
+    for paper in new_papers:
+        analysis = analyses.get(paper["arxiv_id"])
+        category = category_of(analysis, names) if analysis else None
+        if category:
+            paper["analysis"] = analysis
+            buckets[category].append(paper)
+        else:
+            paper["analysis"] = "UNCLASSIFIED\n" + (
+                analysis or "(The analysis request failed; see the log.)")
+            unclassified.append(paper)
+
+    log("")
+    for category in cfg.categories:
+        log(f"{category['heading']}: {len(buckets[category['name']])}")
+    if unclassified:
+        log(f"Unclassified: {len(unclassified)}")
+        warnings.append(
+            "1 paper could not be classified; it is listed under "
+            "Unclassified." if len(unclassified) == 1 else
+            f"{len(unclassified)} papers could not be classified; they "
+            "are listed under Unclassified.")
+    if cfg.watched_authors:
+        log(f"By authors you follow: {len(watched_papers)}")
+
+    digest = {
+        "now": now,
+        "coverage": coverage,
+        "warnings": warnings,
+        "buckets": buckets,
+        "unclassified": unclassified,
+        "watched": watched_papers,
+        "total": len(new_papers),
+    }
+    written = write_digest(cfg, state, digest)
+    remember(new_papers, watched_papers)
+    log("")
+    for path in written:
+        log(f"Digest saved: {path}")
+
+    first = cfg.categories[0]
+    _notify(state, slot, "digest",
+            f"{len(new_papers)} new papers, "
+            f"{len(buckets[first['name']])} under {first['heading']}.",
+            scheduled)
+    html_file = next((p for p in written if p.suffix == ".html"), None)
+    if html_file and (cfg.open_in_browser == "always" or
+                      (cfg.open_in_browser == "manual" and not scheduled)):
+        _open_path(html_file)
+
+    if complete:
+        state["last_success"] = now.isoformat()
+        return EX_OK
+    _notify(state, slot, "partial",
+            "Saved a partial digest; the next run fetches the rest.",
+            scheduled)
+    return EX_TEMPFAIL
+
+
+def _open_path(path):
+    try:
+        webbrowser.open(Path(path).resolve().as_uri())
+    except (OSError, webbrowser.Error, ValueError):
+        pass
+
+
+def cmd_run(cfg, args):
+    scheduled = args.scheduled
+    if scheduled:
+        if not is_due(_load_state(), cfg):
+            return EX_OK
+        # Colleagues behind the same office address would otherwise all
+        # reach arXiv in the same minute.
+        if not args.no_delay and cfg.max_start_delay_minutes:
+            time.sleep(random.uniform(0, cfg.max_start_delay_minutes * 60))
+
+    locked = False
+    if not args.dry_run:
+        locked = _acquire_lock()
+        if not locked:
+            if not scheduled:
+                print("Another arXiver run seems to be in progress. If you "
+                      f"are sure it is not, delete {LOCK_PATH} and try "
+                      "again.")
+            return EX_OK if scheduled else EX_FAILED
+    try:
+        state = _load_state()
+        if scheduled and not is_due(state, cfg):
+            return EX_OK  # another run finished during the delay
+        if not args.dry_run:
+            _open_log()
+        log("")
+        log(f"===== {APP} run, {_utc_now():%Y-%m-%d %H:%M} UTC"
+            f"{' (scheduled)' if scheduled else ''} =====")
+        try:
+            status = run(cfg, args, state, scheduled)
+        except KeyboardInterrupt:
+            log("Stopped.")
+            status = 130
+        except Exception:  # keep the state, log the failure, try again later
+            log(traceback.format_exc())
+            _notify(state, latest_slot(_utc_now(), cfg.schedule_hour),
+                    "crash", f"{APP} hit an error; see data/arxiver.log.",
+                    scheduled)
+            status = EX_FAILED
+        if not args.dry_run:
+            state["last_run"] = {"at": _utc_now().isoformat(),
+                                 "status": status}
+            _atomic_json_write(STATE_PATH, state)
+        if status == EX_OK:
+            log("Done.")
+        elif status == EX_TEMPFAIL:
+            log("Incomplete: the next run picks up where this one stopped.")
+        elif status != 130:
+            log(f"Failed. Details are above and in {LOG_PATH}.")
+        return status
+    finally:
+        _close_log()
+        if locked:
+            _release_lock()
+
+
+# --------------------------------------------------------------------------
+# The API key
+# --------------------------------------------------------------------------
+
+
+def setup_key(cfg):
+    """Ask for the key of the service in use, check it, store it.  Returns
+    the key, or None if nothing usable was entered."""
+    who = cfg.provider_label
+    print()
+    print(f"Paste your {who} API key and press Enter. Nothing appears while")
+    print("you paste or type: that is deliberate, so the key stays off the")
+    print(f"screen. Keys are made at {PROVIDERS[cfg.provider]['keys_url']}")
+    for _ in range(3):
+        try:
+            key = getpass.getpass(f"{who} API key: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not key:
+            print("Nothing entered; nothing changed.")
+            return None
+        verdict, detail = check_key(cfg, key)
+        if verdict == "rejected":
+            print(f"{who} rejected that key ({detail}). Try again, or "
+                  "press Enter to stop.")
+            continue
+        if verdict == "ok":
+            print(f"{who} accepted the key.")
+        elif verdict == "model":
+            print(f"The key works, but {who} does not know the model "
+                  f"{cfg.model!r}: check [{cfg.provider}] in config.toml.")
+        else:
+            print(f"Could not reach {who} to check the key ({detail}); "
+                  "saving it unchecked.")
+        _, explanation = _store_api_key(cfg, key)
+        print(explanation)
+        return key
+    return None
+
+
+# --------------------------------------------------------------------------
+# The schedule: hourly triggers, of which only the first after each
+# weekday slot does anything (see is_due)
+# --------------------------------------------------------------------------
+
+_SYSTEMD_UNIT = "arxiver"
+_LAUNCHD_LABEL = "com.arxiver.digest"
+_WINDOWS_TASK = "arXiver"
+
+
+def _find_uv(name="uv"):
+    exe = name + (".exe" if os.name == "nt" else "")
+    found = shutil.which(name)
+    if found:
+        return found
+    for folder in (Path.home() / ".local" / "bin",
+                   Path.home() / ".cargo" / "bin",
+                   Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+        if (folder / exe).is_file():
+            return str(folder / exe)
+    return None
+
+
+def _scheduled_command():
+    """The command the system scheduler runs, with absolute paths."""
+    tail = [str(BASE_DIR / "arxiver.py"), "run", "--scheduled"]
+    if os.name == "nt":
+        # uvw and --gui-script: no console window flashing up every hour.
+        uvw = _find_uv("uvw")
+        if uvw:
+            return [uvw, "run", "--gui-script"] + tail
+    uv = _find_uv("uv")
+    if uv:
+        return [uv, "run", "--script"] + tail
+    return [sys.executable] + tail
+
+
+def _run_quiet(command):
+    try:
+        done = subprocess.run(command, capture_output=True, text=True,
+                              errors="replace", timeout=60, check=False)
+        return done.returncode, (done.stderr or done.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        return 1, str(error)
+
+
+def _systemd_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "systemd" / "user"
+
+
+def _systemd_quote(argument):
+    return '"' + (argument.replace("\\", "\\\\").replace('"', '\\"')
+                  .replace("%", "%%").replace("$", "$$")) + '"'
+
+
+def _systemd_units(command):
+    service = (
+        "[Unit]\n"
+        f"Description={APP} (arXiv digest)\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"WorkingDirectory={str(BASE_DIR).replace('%', '%%')}\n"
+        f"ExecStart={' '.join(_systemd_quote(a) for a in command)}\n"
+        "# Exit 75 means \"incomplete, try again later\": the next hourly\n"
+        "# trigger does.\n"
+        "SuccessExitStatus=75\n"
+        "TimeoutStartSec=3h\n"
+        "Nice=10\n")
+    timer = (
+        "[Unit]\n"
+        f"Description=Trigger {APP} hourly and after login\n\n"
+        "[Timer]\n"
+        "OnStartupSec=5min\n"
+        "OnCalendar=*-*-* *:00:00\n"
+        "AccuracySec=1min\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n")
+    return service, timer
+
+
+def _windows_task_xml(command):
+    def esc(text):
+        return html.escape(text, quote=False)
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{APP}: fetches new arXiv papers once per weekday.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT1H</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT3H</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{esc(command[0])}</Command>
+      <Arguments>{esc(subprocess.list2cmdline(command[1:]))}</Arguments>
+      <WorkingDirectory>{esc(str(BASE_DIR))}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def _launchd_plist_path():
+    return (Path.home() / "Library" / "LaunchAgents" /
+            f"{_LAUNCHD_LABEL}.plist")
+
+
+def schedule_status():
+    """True if this computer runs arXiver automatically."""
+    if sys.platform == "win32":
+        return _run_quiet(["schtasks", "/Query", "/TN", _WINDOWS_TASK])[0] == 0
+    if sys.platform == "darwin":
+        return _launchd_plist_path().exists()
+    return _run_quiet(["systemctl", "--user", "is-enabled",
+                       f"{_SYSTEMD_UNIT}.timer"])[0] == 0
+
+
+def schedule_on():
+    """(worked?, message)"""
+    command = _scheduled_command()
+    if sys.platform == "win32":
+        fd, xml_path = tempfile.mkstemp(suffix=".xml")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-16") as handle:
+                handle.write(_windows_task_xml(command))
+            code, output = _run_quiet(["schtasks", "/Create", "/TN",
+                                       _WINDOWS_TASK, "/XML", xml_path,
+                                       "/F"])
+        finally:
+            try:
+                os.unlink(xml_path)
+            except OSError:
+                pass
+    elif sys.platform == "darwin":
+        plist = _launchd_plist_path()
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(plist, "wb") as handle:
+            plistlib.dump({
+                "Label": _LAUNCHD_LABEL,
+                "ProgramArguments": command,
+                "WorkingDirectory": str(BASE_DIR),
+                "StartCalendarInterval": {"Minute": 0},
+                "RunAtLoad": True,
+                "ProcessType": "Background",
+                "StandardOutPath": str(DATA_DIR / "launchd.log"),
+                "StandardErrorPath": str(DATA_DIR / "launchd.log"),
+            }, handle)
+        domain = f"gui/{os.getuid()}"
+        _run_quiet(["launchctl", "bootout", f"{domain}/{_LAUNCHD_LABEL}"])
+        code, output = _run_quiet(["launchctl", "bootstrap", domain,
+                                   str(plist)])
+        if code != 0:
+            code, output = _run_quiet(["launchctl", "load", "-w",
+                                       str(plist)])
+    else:
+        if not shutil.which("systemctl"):
+            return False, (
+                "This system has no systemd. Add this line to your crontab "
+                "(crontab -e) instead:\n  0 * * * * "
+                + " ".join(f"'{a}'" for a in command))
+        folder = _systemd_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        service, timer = _systemd_units(command)
+        (folder / f"{_SYSTEMD_UNIT}.service").write_text(service,
+                                                         encoding="utf-8")
+        (folder / f"{_SYSTEMD_UNIT}.timer").write_text(timer,
+                                                       encoding="utf-8")
+        _run_quiet(["systemctl", "--user", "daemon-reload"])
+        code, output = _run_quiet(["systemctl", "--user", "enable", "--now",
+                                   f"{_SYSTEMD_UNIT}.timer"])
+    if code != 0:
+        return False, f"Could not turn the schedule on: {output}"
+    state = _load_state()
+    state["schedule_folder"] = str(BASE_DIR)
+    _atomic_json_write(STATE_PATH, state)
+    return True, ("The schedule is on: arXiver checks every hour and "
+                  "fetches once per weekday. If you move or rename this "
+                  "folder, turn the schedule on again.")
+
+
+def schedule_off():
+    """(worked?, message)"""
+    if sys.platform == "win32":
+        code, output = _run_quiet(["schtasks", "/Delete", "/TN",
+                                   _WINDOWS_TASK, "/F"])
+    elif sys.platform == "darwin":
+        plist = _launchd_plist_path()
+        code, output = _run_quiet(
+            ["launchctl", "bootout",
+             f"gui/{os.getuid()}/{_LAUNCHD_LABEL}"])
+        if code != 0:
+            _run_quiet(["launchctl", "unload", "-w", str(plist)])
+        try:
+            plist.unlink()
+        except FileNotFoundError:
+            pass
+        code = 0
+    else:
+        code, output = _run_quiet(["systemctl", "--user", "disable", "--now",
+                                   f"{_SYSTEMD_UNIT}.timer"])
+        for suffix in ("service", "timer"):
+            try:
+                (_systemd_dir() / f"{_SYSTEMD_UNIT}.{suffix}").unlink()
+            except FileNotFoundError:
+                pass
+        _run_quiet(["systemctl", "--user", "daemon-reload"])
+    if code != 0 and schedule_status():
+        return False, f"Could not turn the schedule off: {output}"
+    state = _load_state()
+    if state.pop("schedule_folder", None) is not None:
+        _atomic_json_write(STATE_PATH, state)
+    return True, "The schedule is off: arXiver only runs when you start it."
+
+
+def cmd_schedule(action):
+    if action == "status":
+        print("The schedule is on." if schedule_status()
+              else "The schedule is off.")
+        return EX_OK
+    worked, message = schedule_on() if action == "on" else schedule_off()
+    print(message)
+    return EX_OK if worked else EX_FAILED
+
+
+# --------------------------------------------------------------------------
+# Menu
+# --------------------------------------------------------------------------
+
+
+def _open_in_editor(path):
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["notepad", str(path)])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-t", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    except OSError as error:
+        print(f"Could not open {path}: {error}")
+
+
+def menu():
+    while True:
+        # Settings are read afresh each time, so edits take effect at once.
+        try:
+            cfg = load_config()
+            problem = None
+        except ConfigError as error:
+            cfg, problem = None, str(error)
+        state = _load_state()
+        last_success = _parse_utc(state.get("last_success"))
+        scheduled = schedule_status()
+        print()
+        print(f"{APP}  ({BASE_DIR})")
+        print("-" * 60)
+        if problem:
+            print(f"  Problem with the settings: {problem}")
+        print("  Last successful fetch: " +
+              (f"{last_success:%Y-%m-%d %H:%M} UTC ({_ago(last_success)})"
+               if last_success else "never"))
+        who = cfg.provider_label if cfg else "API"
+        if cfg:
+            print(f"  AI model:              {cfg.model} ({who})")
+            print(f"  {who + ' API key:':<23}" +
+                  ("stored" if get_api_key(cfg) else "not entered yet"))
+        print("  Automatic daily fetch: " + ("on" if scheduled else "off"))
+        moved = state.get("schedule_folder")
+        if scheduled and moved and moved != str(BASE_DIR):
+            print("  Note: this folder has moved since the schedule was "
+                  "turned on.\n  Turn it off and on again to repair it.")
+        print()
+        print("  Enter  Fetch new papers now")
+        print(f"  k      Enter or change the {who} API key")
+        print(f"  s      Turn the automatic daily fetch "
+              f"{'off' if scheduled else 'on'}")
+        print("  c      Open the settings file (config.toml)")
+        print("  d      Open the list of digests")
+        print("  q      Quit")
+        try:
+            choice = input("> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return EX_OK
+        if choice in ("q", "quit", "exit"):
+            return EX_OK
+        if choice == "c":
+            _open_in_editor(CONFIG_PATH)
+        elif choice == "d":
+            index = SUMMARY_DIR / "index.html"
+            if index.exists():
+                _open_path(index)
+            else:
+                print("There are no digests yet.")
+        elif cfg is None:
+            print("Fix the settings first (press c to open them).")
+        elif choice == "":
+            return cmd_run(cfg, argparse.Namespace(
+                scheduled=False, dry_run=False, since=None, no_delay=True))
+        elif choice == "k":
+            setup_key(cfg)
+        elif choice == "s":
+            print((schedule_off() if scheduled else schedule_on())[1])
+        else:
+            print("Press Enter, or type one of the letters above.")
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+
+def _date_argument(text):
+    return datetime.datetime.strptime(text, "%Y-%m-%d").replace(
+        tzinfo=timezone.utc)
+
+
+def main(argv=None):
+    _prepare_streams()
+    parser = argparse.ArgumentParser(
+        prog="arxiver.py", description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command")
+    run_parser = commands.add_parser(
+        "run", help="fetch whatever is new since the last run")
+    run_parser.add_argument(
+        "--scheduled", action="store_true",
+        help="for the system scheduler: do nothing unless a weekday slot "
+        "has passed since the last successful run")
+    run_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="fetch and count only: no AI calls, nothing written")
+    run_parser.add_argument(
+        "--since", type=_date_argument, metavar="YYYY-MM-DD",
+        help="report everything submitted since this date (UTC)")
+    run_parser.add_argument("--no-delay", action="store_true",
+                            help=argparse.SUPPRESS)
+    commands.add_parser("setup", help="enter or change the API key")
+    schedule_parser = commands.add_parser(
+        "schedule", help="turn the automatic daily fetch on or off")
+    schedule_parser.add_argument("action", choices=("on", "off", "status"))
+    args = parser.parse_args(argv)
+
+    _use_system_certificates()
+    command = args.command
+    if command is None:
+        if _interactive():
+            return menu()
+        command = "run"
+        args = argparse.Namespace(scheduled=False, dry_run=False, since=None,
+                                  no_delay=True)
+    if command == "schedule":
+        return cmd_schedule(args.action)
+    try:
+        cfg = load_config()
+    except ConfigError as error:
+        print(f"Problem with the settings: {error}")
+        if command == "run" and args.scheduled:
+            _open_log()
+            log(f"Problem with the settings: {error}")
+            _close_log()
+        return EX_CONFIG
+    if command == "setup":
+        return EX_OK if setup_key(cfg) else EX_FAILED
+    return cmd_run(cfg, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

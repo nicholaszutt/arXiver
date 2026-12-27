@@ -1,0 +1,4 @@
+# Windows batch files need CRLF line endings; everything else stays LF, so
+# the scripts also run on macOS and Linux after a checkout on Windows.
+* text=auto eol=lf
+*.bat text eol=crlf

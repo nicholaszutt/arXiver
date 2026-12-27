@@ -1,0 +1,11 @@
+# Everything arXiver makes while it runs: digests, state, cache, log.
+summaries/
+data/
+
+__pycache__/
+*.pyc
+.venv/
+
+# Packages built for sending to colleagues.
+dist/
+*.zip

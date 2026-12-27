@@ -1,0 +1,194 @@
+# arXiver settings.
+#
+# Edit this file with any text editor (Notepad is fine) and save it; the next
+# run uses the new settings.  Rules of the format:
+#   - text goes in "double quotes"
+#   - lists go in [square brackets], with commas between the items
+#   - a line that starts with # is a note and is ignored
+# If arXiver reports a "typing mistake", it names the line to look at.
+#
+# Your API key is NOT kept in this file.  Start arXiver and press k.
+
+
+[you]
+# Shown at the top of each digest.  May be left empty.
+name = ""
+# arXiv asks automated readers to say who they are.  Your email is sent to
+# arXiv only, so they can reach you if a run misbehaves.  May be left empty.
+contact_email = ""
+
+
+[arxiv]
+# Which arXiv categories to read.  One is usual; more than one is allowed,
+# for example ["quant-ph", "physics.atom-ph"].  A paper listed in several of
+# them appears once.  These are arXiv's own subject areas and only decide
+# what is read; the sections of your digest are the [[category]] blocks
+# further down.
+# The names are listed at https://arxiv.org/category_taxonomy
+categories = ["quant-ph"]
+
+
+[digest]
+# The title at the top of every digest.
+title = "arXiv digest: trapped-ion and qudit quantum computing"
+# "html" opens in any web browser.  "org" is for Emacs Org mode.  "both"
+# writes the two side by side.
+format = "html"
+# Open the digest in your browser when a run finishes?
+#   "manual"  only after runs you start yourself
+#   "always"  also after automatic (scheduled) runs
+#   "never"
+open_in_browser = "manual"
+
+
+[ai]
+# Which company's model sorts the papers: "openai" or "anthropic".
+# Each needs its own API key (press k in arXiver after changing this), and
+# each has its own section below, where you choose the model.
+provider = "openai"
+# How many papers to classify at once.  Lower it if you see rate-limit
+# warnings; raise it to make a long catch-up faster.
+parallel_requests = 4
+
+
+# Used when provider = "openai".
+[openai]
+model = "gpt-6-luna"
+# Only change this if you use an OpenAI-compatible service somewhere else.
+base_url = "https://api.openai.com/v1"
+
+
+# Used when provider = "anthropic".
+[anthropic]
+# Any Claude model your account can use.  From most to least expensive:
+#   "claude-opus-5-6"     most capable of these
+#   "claude-sonnet-5-6"   about half the price of Opus
+#   "claude-haiku-5-5"    a small fraction of the price; fine for sorting
+# Prices: https://platform.claude.com/docs/en/about-claude/pricing
+model = "claude-opus-5-6"
+# How hard the model thinks about each paper: "low", "medium", "high",
+# "xhigh" or "max".  Higher is slower and costs more; "low" is plenty for
+# sorting abstracts.  Use "" for an older model that rejects this setting.
+effort = "low"
+# Only change this if you reach Claude through a gateway somewhere else.
+base_url = "https://api.anthropic.com/v1"
+
+
+[fetch]
+# The very first run reports this many days, plus arXiv's latest announcement.
+first_run_days = 3
+# After a long break (holiday, laptop off), go back at most this many days.
+max_catchup_days = 14
+# Each run looks this many days before the previous run as well, because
+# arXiv often announces a paper days after it was submitted.  Papers that an
+# earlier digest listed are never repeated, so this does not cause
+# duplicates.  Leave it alone unless you know why you are changing it.
+lookback_days = 10
+
+
+[schedule]
+# Only used when "automatic daily fetch" is turned on from the menu.
+# arXiver then fetches once per weekday, at the first chance after this hour.
+# The hour is in UTC (the same as GMT).  arXiv announces new papers around
+# 01:00 UTC, Monday to Friday.
+hour_utc = 6
+# Automatic runs wait a random time, up to this many minutes, before they
+# start.  This keeps colleagues in the same office from all reaching arXiv in
+# the same minute, which arXiv would refuse.
+max_start_delay_minutes = 20
+
+
+[classification]
+# Who the digest is for.  It completes the sentence
+# "You classify new arXiv papers for ..."
+reader = "a researcher who builds trapped-ion quantum computers and works on qudits (systems with more than two levels)"
+
+# Extra instructions for the model, in plain English.  May be left empty: "".
+extra_rules = """
+Strict tests:
+- Trapped ions count only if the title or abstract explicitly mentions
+  them: trapped ions, ion traps, Paul or Penning traps, or an ion species
+  (Ca+, Yb+, Ba+, Sr+, Be+, Mg+, ...). A general result that "could be
+  implemented" on several platforms is OTHER PLATFORMS.
+- Qudits count only if d > 2 systems are a main subject, not a passing
+  generalisation of a qubit result.
+- If you are unsure between two categories, choose the one with the
+  higher number.
+- For UNRELATED papers, do not use the words "trapped-ion" or "qudit" in
+  the summary.
+"""
+
+
+# The sections of your digest, in order of priority: a paper goes into the
+# FIRST one whose rule fits it.  Add, remove, rename or reorder the
+# [[category]] blocks freely; there can be as few or as many as you like.
+#   name       what the model answers with; keep it short and in capitals
+#   heading    the section title in the digest
+#   rule       plain English: what belongs here
+#   collapsed  true = the section starts folded shut in the digest
+# The last category should catch everything else.
+
+[[category]]
+name = "TRAPPED-ION QUDITS"
+heading = "Trapped-ion qudit papers"
+rule = "trapped ions AND qudits, qutrits or other encodings with more than two computational levels per ion."
+
+[[category]]
+name = "TRAPPED-IONS"
+heading = "Trapped-ion papers"
+rule = "trapped ions are central to the paper. This means experiments on trapped ions (including runs on trapped-ion quantum computers such as Quantinuum or IonQ machines); ion-trap hardware, lasers, photonics, control or integration; or theory written specifically for trapped-ion platforms (Molmer-Sorensen gates, phonon modes, ion shuttling, sympathetic cooling, ...)."
+
+[[category]]
+name = "OTHER QUDITS"
+heading = "Other qudit papers"
+rule = "qudits, qutrits or d-level (d > 2) systems are a main subject, on any other platform or with no specific platform."
+
+[[category]]
+name = "OTHER PLATFORMS"
+heading = "Other platform papers"
+rule = "quantum computing or quantum information with qubits that is not specific to trapped ions. This includes other hardware (superconducting, neutral atoms, photonics, spins, ...) and platform-agnostic theory (algorithms, error correction, decoding, compilation, complexity, benchmarking, quantum machine learning)."
+collapsed = true
+
+[[category]]
+name = "UNRELATED"
+heading = "Unrelated papers"
+rule = "everything else, such as quantum foundations, or quantum optics, many-body or high-energy physics without a quantum-computing or quantum-information angle."
+collapsed = true
+
+
+[watched_authors]
+# Any new paper by one of these people gets its own section at the top of
+# the digest, whatever its arXiv category.  List each person the way they
+# sign papers; adding the form with initials catches both.  An empty list,
+# names = [], switches this off.
+heading = "Authors you follow"
+names = [
+    "Ronald Hanson",
+    "R. Hanson",
+    "Rajibul Islam",
+    "R. Islam",
+    "Isaac L. Chuang",
+    "I. L. Chuang",
+    "Isaac Chuang",
+    "John Chiaverini",
+    "J. Chiaverini",
+    "Jonathan Home",
+    "J. Home",
+    "Boris B. Blinov",
+    "Boris Blinov",
+    "B. Blinov",
+    "Martin Ringbauer",
+    "M. Ringbauer",
+    "Rainer Blatt",
+    "R. Blatt",
+    "Chris Monroe",
+    "C. Monroe",
+    "Christopher Monroe",
+    "Wesley C. Campbell",
+    "W. C. Campbell",
+    "Eric R. Hudson",
+    "E. R. Hudson",
+    "Christopher J. Ballance",
+    "C. J. Ballance",
+    "Luming Duan",
+]
