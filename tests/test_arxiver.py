@@ -26,8 +26,14 @@ def utc(*parts):
     return datetime.datetime(*parts, tzinfo=timezone.utc)
 
 
+# The tests work on a settings file of their own, so that they do not
+# depend on the topics arXiver happens to ship with.
+EXAMPLE = Path(__file__).parent / "example_config.toml"
+SHIPPED = Path(arxiver.__file__).parent / "config.toml"
+
+
 def shipped_config():
-    return arxiver.load_config(Path(arxiver.__file__).parent / "config.toml")
+    return arxiver.load_config(EXAMPLE)
 
 
 ATOM = b"""<?xml version='1.0' encoding='UTF-8'?>
@@ -249,17 +255,32 @@ class Classification(unittest.TestCase):
         self.assertTrue(match("Clemens M. Löschnauer", "C. M. Loschnauer"))
         self.assertFalse(match("C. Monroe", "Marilyn Monroe"))
         self.assertFalse(match("R. Islam", "Rajibul Islamov"))
+        # Full first names have to agree, not just start alike.
+        self.assertTrue(match("Chris Monroe", "Christopher Monroe"))
+        self.assertTrue(match("Chris Monroe", "C. Monroe"))
+        self.assertTrue(match("Jungsang Kim", "J. Kim"))
+        self.assertFalse(match("Jungsang Kim", "Jaewan Kim"))
+        self.assertFalse(match("Chris Monroe", "Charles Monroe"))
 
 
 class Settings(unittest.TestCase):
     def raw(self):
-        path = Path(arxiver.__file__).parent / "config.toml"
+        path = EXAMPLE
         return tomllib.loads(path.read_text(encoding="utf-8"))
 
     def test_shipped_config_loads(self):
         cfg = shipped_config()
         self.assertEqual(cfg.arxiv_categories, ["quant-ph"])
         self.assertEqual(len(cfg.categories), 5)
+        cfg = arxiver.load_config(SHIPPED)
+        self.assertEqual(cfg.arxiv_categories, ["quant-ph"])
+        self.assertEqual([c["heading"] for c in cfg.categories],
+                         ["Trap design", "Two-qubit gates in trapped ions",
+                          "Scaling-related results", "Other papers"])
+        self.assertEqual(cfg.watched_authors,
+                         ["Chris Monroe", "Jungsang Kim", "Crystal Senko"])
+        self.assertEqual(cfg.format, "html")
+        self.assertEqual(cfg.provider, "claude_code")
         self.assertEqual(cfg.format, "html")
         self.assertEqual(cfg.max_catchup_days, 14)
         self.assertNotIn("contact", cfg.user_agent)
@@ -302,7 +323,7 @@ class Settings(unittest.TestCase):
 
     def test_bom_from_notepad_is_accepted(self):
         import tempfile
-        text = (Path(arxiver.__file__).parent / "config.toml").read_text(
+        text = (EXAMPLE).read_text(
             encoding="utf-8")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "config.toml"
@@ -311,7 +332,7 @@ class Settings(unittest.TestCase):
 
 
 def config_for(provider, **anthropic):
-    path = Path(arxiver.__file__).parent / "config.toml"
+    path = EXAMPLE
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     raw["ai"]["provider"] = provider
     raw["anthropic"].update(anthropic)
@@ -459,7 +480,7 @@ class Providers(unittest.TestCase):
 
 
 def claude_code_config(**settings):
-    path = Path(arxiver.__file__).parent / "config.toml"
+    path = EXAMPLE
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     raw["ai"]["provider"] = settings.pop("provider", "claude_code")
     raw["claude_code"].update(settings)
@@ -641,7 +662,7 @@ class ProviderChoice(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.config = self.folder / "config.toml"
-        shipped = Path(arxiver.__file__).parent / "config.toml"
+        shipped = SHIPPED
         self.config.write_text(shipped.read_text(encoding="utf-8"),
                                encoding="utf-8")
         self.setups = []
@@ -711,6 +732,87 @@ class ProviderChoice(unittest.TestCase):
         self.assertEqual(arxiver.load_config(self.config).provider,
                          "claude_code")
 
+    def answer(self, function, *typed):
+        import contextlib
+        import io
+        answers = iter(typed)
+
+        def typing(prompt=""):
+            try:
+                return next(answers)
+            except StopIteration:
+                raise EOFError from None
+        with mock.patch("builtins.input", typing), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return function(arxiver.load_config(self.config))
+
+    def test_enter_three_times_changes_nothing(self):
+        before = self.config.read_text(encoding="utf-8")
+        cfg = self.answer(arxiver.ask_what_to_read, "", "", "")
+        self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+        self.assertEqual(len(cfg.categories), 4)
+
+    def test_the_three_answers_are_written(self):
+        cfg = self.answer(
+            arxiver.ask_what_to_read,
+            'Ada Lovelace, "Emmy Noether" , ada lovelace',
+            "scaling-related results, Error correction & decoding, Other",
+            "quant-ph, physics.atom-ph")
+        self.assertEqual(cfg.watched_authors, ["Ada Lovelace", "Emmy Noether"])
+        self.assertEqual(cfg.arxiv_categories, ["quant-ph", "physics.atom-ph"])
+        self.assertEqual(
+            [(c["name"], c["heading"]) for c in cfg.categories],
+            [("SCALING", "Scaling-related results"),
+             ("ERROR CORRECTION DECODING", "Error correction & decoding"),
+             ("OTHER 2", "Other"), ("OTHER", "Other papers")])
+        # A topic that was a section already keeps its rule; a new one
+        # gets a short one; the catch-all stays last and folded.
+        self.assertIn("QCCD", cfg.categories[0]["rule"])
+        self.assertEqual(cfg.categories[1]["rule"], "Error correction & "
+                         "decoding is a main subject of the paper.")
+        self.assertTrue(cfg.categories[-1]["collapsed"])
+        after = self.config.read_text(encoding="utf-8")
+        self.assertEqual(arxiver.load_config(self.config).watched_authors,
+                         cfg.watched_authors)
+        # The notes around the settings are still there.
+        for note in ("# The sections of your digest", "[watched_authors]\n# Any",
+                     "# Which arXiv categories to read", "[fetch]"):
+            self.assertIn(note, after)
+        self.assertEqual(after.count("\n[[category]]\n"), 4)
+        self.assertIn('collapsed = true\n\n\n[watched_authors]', after)
+
+    def test_none_and_wrong_answers(self):
+        cfg = self.answer(arxiver.ask_authors, "none")
+        self.assertEqual(cfg.watched_authors, [])
+        self.assertIn("names = []", self.config.read_text(encoding="utf-8"))
+        cfg = self.answer(arxiver.ask_topics, "none")
+        self.assertEqual([c["name"] for c in cfg.categories], ["OTHER"])
+        # Not an arXiv category: asked again, and the file is left alone.
+        cfg = self.answer(arxiver.ask_arxiv_categories, "Quantum Physics!",
+                          " , ", "cs.LG")
+        self.assertEqual(cfg.arxiv_categories, ["cs.LG"])
+        # Closing a question is not an answer.
+        self.assertIsNone(self.answer(arxiver.ask_arxiv_categories))
+
+    def test_first_setup(self):
+        arxiver._atomic_json_write(arxiver.STATE_PATH,
+                                   {"provider_chosen": True})
+        self.assertIsNone(self.answer(arxiver.first_setup, "", ""))
+        self.assertNotIn("setup_done", arxiver._load_state())
+        self.assertIsNotNone(self.answer(arxiver.first_setup, "", "", ""))
+        self.assertTrue(arxiver._load_state()["setup_done"])
+
+    def test_lists_in_the_settings_text(self):
+        text = ('[a]\nnames = [\n  "x]", # [note]\n  \'y\',\n]\nk = 1\n'
+                '[b]\nnames = ["z"]\n')
+        self.assertEqual(
+            arxiver._with_list(text, "a", "names", ["p", 'q "r"']),
+            '[a]\nnames = ["p", "q \\"r\\""]\nk = 1\n[b]\nnames = ["z"]\n')
+        self.assertEqual(arxiver._with_list("[a]\nk = 1\n", "a", "n", []),
+                         "[a]\nn = []\nk = 1\n")
+        self.assertTrue(arxiver._with_list("[a]\n", "b", "n", ["x"])
+                        .endswith('[b]\nn = ["x"]\n'))
+
 
 class Output(unittest.TestCase):
     def digest(self, cfg):
@@ -753,8 +855,7 @@ class Output(unittest.TestCase):
         page.encode("ascii")  # the page itself is plain ASCII here
 
     def test_sections_follow_the_settings(self):
-        raw = tomllib.loads((Path(arxiver.__file__).parent /
-                             "config.toml").read_text(encoding="utf-8"))
+        raw = tomllib.loads((EXAMPLE).read_text(encoding="utf-8"))
         raw["arxiv"]["categories"] = ["quant-ph", "physics.atom-ph"]
         raw["digest"]["title"] = "Atoms & light"
         raw["watched_authors"]["heading"] = "Groups I track"
@@ -838,8 +939,7 @@ class Output(unittest.TestCase):
         self.assertRegex(org, r"(?m)^\*\*\* \[9/10\] \w+ et al\. - ")
         self.assertIn("arxiv.org/html/2612.00002v1", org)
 
-        raw = tomllib.loads((Path(arxiver.__file__).parent /
-                             "config.toml").read_text(encoding="utf-8"))
+        raw = tomllib.loads((EXAMPLE).read_text(encoding="utf-8"))
         raw["digest"]["top_picks"] = 0
         off = arxiver.Config(raw)
         self.assertEqual(arxiver.top_picks(off, digest), [])

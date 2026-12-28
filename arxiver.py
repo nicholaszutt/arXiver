@@ -1056,11 +1056,17 @@ def _author_matches(configured_name, actual_name):
         return bool(configured and configured == actual)
     if configured[-1] != actual[-1]:
         return False
-    configured_initials = [part[0] for part in configured[:-1] if part]
-    actual_initials = [part[0] for part in actual[:-1] if part]
-    return bool(configured_initials
-                and all(initial in actual_initials
-                        for initial in configured_initials))
+    def same_given_name(ours, theirs):
+        # An initial matches any name that starts with it; two full names
+        # must agree, or one be short for the other (Chris, Christopher).
+        if len(ours) == 1 or len(theirs) == 1:
+            return ours[0] == theirs[0]
+        return ours.startswith(theirs) or theirs.startswith(ours)
+
+    return bool(configured[:-1]
+                and all(any(same_given_name(ours, theirs)
+                            for theirs in actual[:-1])
+                        for ours in configured[:-1]))
 
 
 def _matching_author(cfg, paper):
@@ -2642,6 +2648,267 @@ def choose_provider(cfg, first_time=False):
 
 
 # --------------------------------------------------------------------------
+# The first questions: whom to watch, which topics, which arXiv categories.
+# The answers are written into config.toml as text, so that its notes and
+# layout survive.
+# --------------------------------------------------------------------------
+
+_CATEGORY_LINE = re.compile(r"^[ \t]*\[\[category\]\]", re.M)
+
+
+def _toml_text(text):
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _toml_list(key, items):
+    one_line = f"{key} = [{', '.join(_toml_text(item) for item in items)}]"
+    if len(one_line) <= 76:
+        return one_line
+    return (f"{key} = [\n"
+            + "".join(f"    {_toml_text(item)},\n" for item in items) + "]")
+
+
+def _value_end(text, start):
+    """Where the value that starts at START ends: a [list], which may run
+    over several lines, or else the rest of the line."""
+    if text[start:start + 1] != "[":
+        end = text.find("\n", start)
+        return len(text) if end < 0 else end
+    depth, quote, at = 0, None, start
+    while at < len(text):
+        char = text[at]
+        if quote:
+            if char == "\\" and quote == '"':
+                at += 1
+            elif char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "#":
+            at = text.find("\n", at)
+            if at < 0:
+                break
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if not depth:
+                return at + 1
+        at += 1
+    return len(text)
+
+
+def _with_list(text, section, key, items):
+    """The text of config.toml with [SECTION] KEY set to the list ITEMS."""
+    line = _toml_list(key, items)
+    header = re.search(rf"^[ \t]*\[{re.escape(section)}\][^\n]*\n", text,
+                       re.M)
+    if not header:
+        return text.rstrip("\n") + f"\n\n\n[{section}]\n{line}\n"
+    following = _SECTION_LINE.search(text, header.end())
+    end = following.start() if following else len(text)
+    found = re.compile(rf"^[ \t]*{re.escape(key)}[ \t]*=[ \t]*",
+                       re.M).search(text, header.end(), end)
+    if not found:
+        return text[:header.end()] + line + "\n" + text[header.end():]
+    return (text[:found.start()] + line
+            + text[_value_end(text, found.end()):])
+
+
+def _category_block(category):
+    block = ("[[category]]\n"
+             f"name = {_toml_text(category['name'])}\n"
+             f"heading = {_toml_text(category['heading'])}\n"
+             f"rule = {_toml_text(category['rule'])}\n")
+    if category.get("collapsed"):
+        block += "collapsed = true\n"
+    return block
+
+
+def _with_categories(text, categories):
+    """The text of config.toml with its [[category]] blocks replaced by
+    CATEGORIES."""
+    blocks = "\n".join(_category_block(category) for category in categories)
+    first = _CATEGORY_LINE.search(text)
+    if not first:
+        return text.rstrip("\n") + "\n\n\n" + blocks
+    end = len(text)
+    for header in _SECTION_LINE.finditer(text, first.end()):
+        if not _CATEGORY_LINE.match(text, header.start()):
+            end = header.start()
+            break
+    # Notes and blank lines in front of the next section stay with it.
+    lines = text[first.start():end].split("\n")
+    kept = len(lines)
+    while kept and (not lines[kept - 1].strip()
+                    or lines[kept - 1].lstrip().startswith("#")):
+        kept -= 1
+    rest = "\n".join(lines[kept:])
+    return text[:first.start()] + blocks + rest + text[end:]
+
+
+def _rewrite_config(change, path=None):
+    """Put CHANGE(text) in place of config.toml's text, if the result is
+    a sound settings file.  Returns the settings as they are now, or
+    raises ConfigError and leaves the file alone."""
+    path = CONFIG_PATH if path is None else path
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as error:
+        raise ConfigError(f"could not read {path}: {error}") from None
+    changed = change(text)
+    try:
+        cfg = Config(tomllib.loads(changed))
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(f"config.toml has a typing mistake: {error}") \
+            from None
+    if changed != text:
+        try:
+            _atomic_write(path, changed)
+        except OSError as error:
+            raise ConfigError(f"could not write {path}: {error}") from None
+    return cfg
+
+
+def _topic_categories(cfg, topics):
+    """The [[category]] list for TOPICS: a topic that is a section already
+    keeps its block (and its rule); a new one gets a short rule; the last
+    category, which catches everything else, stays."""
+    existing = {category["heading"].casefold(): category
+                for category in cfg.categories[:-1]}
+    last = cfg.categories[-1]
+    used = {_norm_label(last["name"])}
+    result = []
+    for topic in topics:
+        category = existing.get(topic.casefold())
+        if category is None:
+            name = _clean_space(re.sub(r"[^A-Za-z0-9 -]+", " ",
+                                       topic)).upper() or "TOPIC"
+            category = {"name": name, "heading": topic[:1].upper() + topic[1:],
+                        "rule": f"{topic} is a main subject of the paper."}
+        base, number = category["name"], 2
+        while _norm_label(category["name"]) in used:
+            category = dict(category, name=f"{base} {number}")
+            number += 1
+        used.add(_norm_label(category["name"]))
+        result.append(category)
+    return result + [last]
+
+
+def _ask_list(question, current, allow_none=False):
+    """Ask for a list, typed with commas.  Returns the list, CURRENT on a
+    bare Enter, or None if the question was closed."""
+    print()
+    print(question)
+    print(f"  Now: {', '.join(current) if current else 'none'}")
+    extra = ', or type "none"' if allow_none else ""
+    while True:
+        try:
+            answer = input("Type yours with commas between them, or press "
+                           f"Enter to keep these{extra}:\n> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        answer = _clean_space(answer)
+        if not answer:
+            return list(current)
+        if allow_none and answer.casefold() in ("none", '"none"'):
+            return []
+        items = []
+        for item in answer.split(","):
+            item = _clean_space(item.strip(" \"'"))
+            if item and item.casefold() not in (x.casefold() for x in items):
+                items.append(item)
+        if items:
+            return items
+        print("Nothing to use in that; please try again.")
+
+
+def _ask_and_save(cfg, question, current, change, allow_none=False):
+    """One question of the three: ask, write the answer into config.toml,
+    and ask again if it cannot be used.  Returns the settings to go on
+    with, or None if the question was closed."""
+    while True:
+        items = _ask_list(question, current, allow_none)
+        if items is None:
+            return None
+        if items == list(current):
+            return cfg
+        try:
+            return _rewrite_config(lambda text: change(text, items))
+        except ConfigError as error:
+            print(f"That cannot be used: {error}")
+
+
+def ask_authors(cfg):
+    return _ask_and_save(
+        cfg, "Whose new papers should always be pointed out to you? Give "
+        "names as\nthey appear on papers; initials are matched too.",
+        cfg.watched_authors,
+        lambda text, names: _with_list(text, "watched_authors", "names",
+                                       names),
+        allow_none=True)
+
+
+def ask_topics(cfg):
+    return _ask_and_save(
+        cfg, "Which topics should the digest be organised by? Each becomes "
+        "a section;\npapers on none of them go under "
+        f"\"{cfg.categories[-1]['heading']}\".",
+        [category["heading"] for category in cfg.categories[:-1]],
+        lambda text, topics: _with_categories(
+            text, _topic_categories(cfg, topics)),
+        allow_none=True)
+
+
+def ask_arxiv_categories(cfg):
+    return _ask_and_save(
+        cfg, "Which arXiv categories should be read? (Their names, such as "
+        "quant-ph\nor physics.atom-ph, are listed at "
+        "https://arxiv.org/category_taxonomy)",
+        cfg.arxiv_categories,
+        lambda text, names: _with_list(text, "arxiv", "categories", names))
+
+
+def ask_what_to_read(cfg):
+    """The three questions in a row.  Returns the settings to go on with,
+    or None if one of them was closed."""
+    for ask in (ask_authors, ask_topics, ask_arxiv_categories):
+        cfg = ask(cfg)
+        if cfg is None:
+            return None
+    return cfg
+
+
+def first_setup(cfg):
+    """What a new folder is asked before anything else: the AI service,
+    then the three questions.  Returns the settings to go on with, or None
+    if a question was closed; it is then asked again at the next start."""
+    if not _load_state().get("provider_chosen"):
+        cfg = choose_provider(cfg, first_time=True)
+        if not _load_state().get("provider_chosen"):
+            return None
+    print()
+    print("Three more questions, about what you want to read. Enter keeps "
+          "what is shown;\nall of it can be changed later (t in the menu, "
+          "or config.toml).")
+    cfg = ask_what_to_read(cfg)
+    if cfg is None:
+        return None
+    state = _load_state()
+    state["setup_done"] = True
+    try:
+        _atomic_json_write(STATE_PATH, state)
+    except OSError:
+        pass  # asked again next time: a nuisance, not a failure
+    print()
+    print("Saved. For finer control (the rule that says what belongs in "
+          "each section,\nthe digest's title, who it is for), press c in "
+          "the menu.")
+    return cfg
+
+
+# --------------------------------------------------------------------------
 # The schedule: hourly triggers, of which only the first after each
 # weekday slot does anything (see is_due)
 # --------------------------------------------------------------------------
@@ -2925,13 +3192,13 @@ def menu():
             cfg, problem = None, str(error)
         state = _load_state()
         last_success = _parse_utc(state.get("last_success"))
-        # A new folder: ask once which service to use, before anything
-        # else.  A folder that has fetched before made its choice long ago.
-        if cfg and not last_success and not state.get("provider_chosen"):
-            cfg = choose_provider(cfg, first_time=True)
+        # A new folder: ask once which service to use and what to read,
+        # before anything else.  A folder that has fetched before made its choice long ago.
+        if cfg and not last_success and not state.get("setup_done"):
+            cfg = first_setup(cfg)
+            if cfg is None:
+                return EX_OK  # a question was closed, not answered
             state = _load_state()
-            if not state.get("provider_chosen"):
-                return EX_OK  # the question was closed, not answered
         scheduled = schedule_status()
         print()
         print(f"{APP}  ({BASE_DIR})")
@@ -2965,6 +3232,7 @@ def menu():
             print(f"  k      Enter or change the {who} API key")
         print("  p      Choose between Claude sign-in, Claude API key "
               "and OpenAI API key")
+        print("  t      Change the authors, topics and arXiv categories")
         print(f"  s      Turn the automatic daily fetch "
               f"{'off' if scheduled else 'on'}")
         print("  c      Open the settings file (config.toml)")
@@ -2994,6 +3262,8 @@ def menu():
             setup_key(cfg)
         elif choice == "p":
             choose_provider(cfg)
+        elif choice == "t":
+            ask_what_to_read(cfg)
         elif choice == "s":
             print((schedule_off() if scheduled else schedule_on())[1])
         else:

@@ -25,12 +25,13 @@ contact_email = ""
 # what is read; the sections of your digest are the [[category]] blocks
 # further down.
 # The names are listed at https://arxiv.org/category_taxonomy
+# arXiver asks for these the first time you start it.
 categories = ["quant-ph"]
 
 
 [digest]
 # The title at the top of every digest.
-title = "arXiv digest: trapped-ion and qudit quantum computing"
+title = "arXiv digest: trapped-ion quantum computing"
 # "html" opens in any web browser.  "org" is for Emacs Org mode.  "both"
 # writes the two side by side.
 format = "html"
@@ -136,21 +137,15 @@ max_start_delay_minutes = 20
 [classification]
 # Who the digest is for.  It completes the sentence
 # "You classify new arXiv papers for ..."
-reader = "a researcher who builds trapped-ion quantum computers and works on qudits (systems with more than two levels)"
+reader = "a researcher who builds trapped-ion quantum computers"
 
 # Extra instructions for the model, in plain English.  May be left empty: "".
 extra_rules = """
 Strict tests:
-- Trapped ions count only if the title or abstract explicitly mentions
-  them: trapped ions, ion traps, Paul or Penning traps, or an ion species
-  (Ca+, Yb+, Ba+, Sr+, Be+, Mg+, ...). A general result that "could be
-  implemented" on several platforms is OTHER PLATFORMS.
-- Qudits count only if d > 2 systems are a main subject, not a passing
-  generalisation of a qubit result.
-- If you are unsure between two categories, choose the one with the
-  higher number.
-- For UNRELATED papers, do not use the words "trapped-ion" or "qudit" in
-  the summary.
+- A paper belongs in a category only if its title or abstract shows that
+  the category's subject is a main subject of the paper. A general result
+  that "could be applied" there is not enough.
+- If you are unsure between two categories, choose the later one.
 """
 
 
@@ -163,68 +158,42 @@ Strict tests:
 #   collapsed  true = the section starts folded shut in the digest, showing
 #              only its title and how many papers it holds; click to open
 # The last category should catch everything else.
+# arXiver asks for your topics the first time you start it and writes a
+# simple block for each one here, in front of the last category.  The
+# rules it writes are short; a fuller rule, like the ones below, sorts
+# better.
 
 [[category]]
-name = "TRAPPED-ION QUDITS"
-heading = "Trapped-ion qudit papers"
-rule = "trapped ions AND qudits, qutrits or other encodings with more than two computational levels per ion."
+name = "TRAP DESIGN"
+heading = "Trap design"
+rule = "the design, geometry, fabrication or characterisation of ion traps is the main subject, especially surface-electrode (chip) traps: electrode layouts, junctions, multi-zone or microfabricated traps, trap materials, and traps with integrated photonics or electronics."
 
 [[category]]
-name = "TRAPPED-IONS"
-heading = "Trapped-ion papers"
-rule = "trapped ions are central to the paper. This means experiments on trapped ions (including runs on trapped-ion quantum computers such as Quantinuum or IonQ machines); ion-trap hardware, lasers, photonics, control or integration; or theory written specifically for trapped-ion platforms (Molmer-Sorensen gates, phonon modes, ion shuttling, sympathetic cooling, ...)."
+name = "TWO-QUBIT GATES"
+heading = "Two-qubit gates in trapped ions"
+rule = "two-qubit (entangling) gates between trapped-ion qubits are the main subject: new gate schemes or pulse designs, fidelity records, gate speed, or the error budget and error sources of such gates. A paper that only uses two-qubit gates inside a circuit, algorithm or benchmark does not count."
 
 [[category]]
-name = "OTHER QUDITS"
-heading = "Other qudit papers"
-rule = "qudits, qutrits or d-level (d > 2) systems are a main subject, on any other platform or with no specific platform."
+name = "SCALING"
+heading = "Scaling-related results"
+rule = "scaling trapped-ion systems up is the main subject: results with large numbers of ions or qubits (long chains, 2D crystals, large registers); architectures and demonstrations aimed at scale, such as QCCD, ion transport between zones, trap arrays, or photonic links between ion-trap modules; and control or optical-addressing methods built for many ions."
 
 [[category]]
-name = "OTHER PLATFORMS"
-heading = "Other platform papers"
-rule = "quantum computing or quantum information with qubits that is not specific to trapped ions. This includes other hardware (superconducting, neutral atoms, photonics, spins, ...) and platform-agnostic theory (algorithms, error correction, decoding, compilation, complexity, benchmarking, quantum machine learning)."
-collapsed = true
-
-[[category]]
-name = "UNRELATED"
-heading = "Unrelated papers"
-rule = "everything else, such as quantum foundations, or quantum optics, many-body or high-energy physics without a quantum-computing or quantum-information angle."
+name = "OTHER"
+heading = "Other papers"
+rule = "everything else."
 collapsed = true
 
 
 [watched_authors]
 # Any new paper by one of these people gets its own section at the top of
-# the digest, whatever its arXiv category.  List each person the way they
-# sign papers; adding the form with initials catches both.  An empty list,
-# names = [], switches this off.
+# the digest, whatever its arXiv category.  A name also matches its forms
+# with initials or a longer first name ("Chris Monroe" finds "C. Monroe"
+# and "Christopher Monroe").  An empty list, names = [], switches this off.
+# arXiver asks for these the first time you start it.
 heading = "Authors you follow"
 names = [
-    "Ronald Hanson",
-    "R. Hanson",
-    "Rajibul Islam",
-    "R. Islam",
-    "Isaac L. Chuang",
-    "I. L. Chuang",
-    "Isaac Chuang",
-    "John Chiaverini",
-    "J. Chiaverini",
-    "Jonathan Home",
-    "J. Home",
-    "Boris B. Blinov",
-    "Boris Blinov",
-    "B. Blinov",
-    "Martin Ringbauer",
-    "M. Ringbauer",
-    "Rainer Blatt",
-    "R. Blatt",
     "Chris Monroe",
-    "C. Monroe",
-    "Christopher Monroe",
-    "Wesley C. Campbell",
-    "W. C. Campbell",
-    "Eric R. Hudson",
-    "E. R. Hudson",
-    "Christopher J. Ballance",
-    "C. J. Ballance",
-    "Luming Duan",
+    "Jungsang Kim",
+    "Crystal Senko",
 ]

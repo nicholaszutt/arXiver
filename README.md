@@ -38,8 +38,10 @@ You need three things:
    "arXiver": the one to open is the one whose *Type* is **Windows Batch
    File** (its icon is a small window with gears). If Windows shows a blue
    "Windows protected your PC" box, choose *More info*, then *Run anyway*.
-3. Answer the question about the AI model (type `1`, `2` or `3`). If you
-   chose a key, paste it and press Enter.
+3. Answer the questions: first which AI model to use (type `1`, `2` or
+   `3`; if you chose a key, paste it and press Enter), then whose papers to
+   watch for, which topics to sort by, and which arXiv categories to read.
+   Pressing Enter at any of these keeps what is shown.
 
 ### Mac
 
@@ -48,15 +50,19 @@ You need three things:
 2. Double-click **arXiver.command** in this folder. The first time, macOS
    may refuse because the file was downloaded: right-click it, choose
    *Open*, then *Open* again.
-3. Answer the question about the AI model (type `1`, `2` or `3`). If you
-   chose a key, paste it and press Return.
+3. Answer the questions: first which AI model to use (type `1`, `2` or
+   `3`; if you chose a key, paste it and press Return), then whose papers to
+   watch for, which topics to sort by, and which arXiv categories to read.
+   Pressing Return at any of these keeps what is shown.
 
 ### Linux
 
 1. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh`
 2. Run `./arXiver.sh` in this folder.
-3. Answer the question about the AI model (type `1`, `2` or `3`). If you
-   chose a key, paste it and press Enter.
+3. Answer the questions: first which AI model to use (type `1`, `2` or
+   `3`; if you chose a key, paste it and press Enter), then whose papers to
+   watch for, which topics to sort by, and which arXiv categories to read.
+   Pressing Enter at any of these keeps what is shown.
 
 The first start takes a minute while uv downloads what it needs. A key is
 stored in your computer's own password store (Windows Credential Manager,
@@ -71,6 +77,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | Enter | Fetch new papers now, then open the digest in your browser |
 | `k` | Enter or change the API key (or check the Claude Code sign-in) |
 | `p` | Choose again between Claude sign-in, Claude API key and OpenAI API key |
+| `t` | Change the authors to watch, the topics and the arXiv categories |
 | `s` | Turn the automatic daily fetch on or off |
 | `c` | Open the settings file |
 | `d` | Open the list of all digests |
@@ -114,6 +121,12 @@ type one.
 
 ## Making it yours
 
+The first start asks for the three things most people change: the authors
+to watch, the topics, and the arXiv categories. `t` in the menu asks them
+again. A topic you type becomes a section with a one-line rule ("... is a
+main subject of the paper"); for a rule that sorts better, write a fuller
+one in `config.toml`.
+
 Press `c` to open `config.toml`. The notes inside explain each setting. The
 ones you are most likely to change:
 
@@ -132,8 +145,9 @@ ones you are most likely to change:
 - **`[watched_authors]`**: `names` lists people whose new papers you want
   flagged, and `heading` is the title of their section.
 
-The file ships with a worked example for trapped-ion and qudit quantum
-computing. Changing the categories or the model makes arXiver sort papers
+The file ships with a worked example for trapped-ion quantum computing:
+sections for trap design, two-qubit gates and scaling, and three authors
+to watch. Changing the categories or the model makes arXiver sort papers
 afresh from the next run on; old digests stay as they are.
 
 ## Choosing the AI model
