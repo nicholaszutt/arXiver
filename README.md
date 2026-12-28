@@ -187,3 +187,7 @@ Run these through the launcher (`arXiver.bat run --dry-run`,
 Setting the environment variable `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`,
 when Anthropic is the provider) overrides the stored key.
 All dates and times are UTC.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
