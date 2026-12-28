@@ -188,12 +188,14 @@ collapsed = true
 
 
 [watched_authors]
-# Any new paper by one of these people gets its own section at the top of
+# Any new paper by one of these people is listed in a section of its own in
 # the digest, whatever its arXiv category.  arXiv finds a name only as it
 # is spelled, so arXiver asks for each name as written and with initials
 # ("Chris Monroe" also finds "C. Monroe").  A different first name on some
-# papers needs a line of its own ("Christopher Monroe").  An empty list,
-# names = [], switches this off.
+# papers needs a line of its own ("Christopher Monroe").  "=" in front of
+# a name means only as written, for a name whose initials are common:
+# "=Xiaoyang Shi" keeps every X. Shi out.  An empty list, names = [],
+# switches this off.
 # arXiver asks for these the first time you start it.
 heading = "Authors you follow"
 # Where their section goes in the digest.  "" puts it after the sections you

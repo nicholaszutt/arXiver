@@ -1077,6 +1077,8 @@ def _author_matches(configured_name, actual_name):
     actual = _normalize_author_name(actual_name).split()
     if not configured or not actual or configured == actual:
         return bool(configured and configured == actual)
+    if configured_name.lstrip().startswith("="):
+        return False  # "=Name": only as written
     if configured[-1] != actual[-1]:
         return False
     def same_given_name(ours, theirs):
@@ -1108,7 +1110,11 @@ def _author_search_names(cfg):
     with initials; _matching_author then keeps the right people."""
     names, known = [], set()
     for name in cfg.watched_authors:
-        for form in (name, _initials_form(name)):
+        # "=Name" is asked for only as written: for a name whose initials
+        # are common ("=Xiaoyang Shi", or every X. Shi turns up).
+        exact = name.startswith("=")
+        name = name.lstrip("= ")
+        for form in ((name,) if exact else (name, _initials_form(name))):
             if form.casefold() not in known:
                 known.add(form.casefold())
                 names.append(form)
@@ -1118,7 +1124,7 @@ def _author_search_names(cfg):
 def _matching_author(cfg, paper):
     for watched in cfg.watched_authors:
         if any(_author_matches(watched, name) for name in paper["authors"]):
-            return watched
+            return watched.lstrip("= ")
     return None
 
 

@@ -271,11 +271,21 @@ class Classification(unittest.TestCase):
         self.assertEqual(form("Madonna"), "Madonna")
         raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
         raw["watched_authors"]["names"] = ["Chris Monroe", "c. monroe",
-                                           "R. Blatt", "Crystal Senko"]
+                                           "R. Blatt", "Crystal Senko",
+                                           "=Xiaoyang Shi"]
+        cfg = arxiver.Config(raw)
         self.assertEqual(
-            arxiver._author_search_names(arxiver.Config(raw)),
+            arxiver._author_search_names(cfg),
             ["Chris Monroe", "C. Monroe", "R. Blatt", "Crystal Senko",
-             "C. Senko"])
+             "C. Senko", "Xiaoyang Shi"])
+        # "=Name": only as written, and shown without the mark.
+        match = arxiver._author_matches
+        self.assertTrue(match("=Xiaoyang Shi", "Xiaoyang Shi"))
+        self.assertFalse(match("=Xiaoyang Shi", "X. Shi"))
+        self.assertEqual(arxiver._matching_author(
+            cfg, {"authors": ["A. Other", "Xiaoyang Shi"]}), "Xiaoyang Shi")
+        self.assertIsNone(arxiver._matching_author(
+            cfg, {"authors": ["X. Shi"]}))
 
 
 class Settings(unittest.TestCase):
