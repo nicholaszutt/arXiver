@@ -9,13 +9,20 @@ it if you wish.
 
 ## Setting up (once, about five minutes)
 
-You need two things:
+You need three things:
 
-- **An API key** from OpenAI (<https://platform.openai.com/api-keys>) or
-  from Anthropic (<https://platform.claude.com/settings/keys>). arXiver
-  uses OpenAI unless you change that; see *Choosing the AI model* below.
-  (If you have Claude Code installed and signed in, arXiver can use that
-  instead of a key; see *Without an API key* below.)
+- **This folder on your computer.** On the project's GitHub page, press the
+  green **Code** button, choose **Download ZIP**, and unpack the ZIP file
+  (on Windows: right-click it and choose *Extract All*; do not run arXiver
+  from inside the ZIP). If you use git, `git clone` works as well.
+- **A way to reach an AI model.** One of:
+  - **Claude Code**, installed and signed in on this computer (through a
+    company plan, for example). There is then no key to enter; see
+    *Without an API key* below.
+  - **An API key from Anthropic** (<https://platform.claude.com/settings/keys>).
+  - **An API key from OpenAI** (<https://platform.openai.com/api-keys>).
+
+  arXiver asks which of the three you want the first time you start it.
 - A free helper tool called **uv**, which fetches the right version of
   Python for arXiver so you do not have to install Python yourself.
 
@@ -28,7 +35,8 @@ You need two things:
    `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`.
 2. Double-click **arXiver.bat** in this folder. If Windows shows a blue
    "Windows protected your PC" box, choose *More info*, then *Run anyway*.
-3. Press `k`, paste your API key, press Enter.
+3. Answer the question about the AI model (type `1`, `2` or `3`). If you
+   chose a key, paste it and press Enter.
 
 ### Mac
 
@@ -37,15 +45,17 @@ You need two things:
 2. Double-click **arXiver.command** in this folder. The first time, macOS
    may refuse because the file was downloaded: right-click it, choose
    *Open*, then *Open* again.
-3. Press `k`, paste your API key, press Return.
+3. Answer the question about the AI model (type `1`, `2` or `3`). If you
+   chose a key, paste it and press Return.
 
 ### Linux
 
 1. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh`
 2. Run `./arXiver.sh` in this folder.
-3. Press `k`, paste your API key, press Enter.
+3. Answer the question about the AI model (type `1`, `2` or `3`). If you
+   chose a key, paste it and press Enter.
 
-The first start takes a minute while uv downloads what it needs. The key is
+The first start takes a minute while uv downloads what it needs. A key is
 stored in your computer's own password store (Windows Credential Manager,
 macOS Keychain, or the Linux keyring), not in this folder.
 
@@ -56,7 +66,8 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | Key | What it does |
 |---|---|
 | Enter | Fetch new papers now, then open the digest in your browser |
-| `k` | Enter or change the API key |
+| `k` | Enter or change the API key (or check the Claude Code sign-in) |
+| `p` | Choose again between Claude sign-in, Claude API key and OpenAI API key |
 | `s` | Turn the automatic daily fetch on or off |
 | `c` | Open the settings file |
 | `d` | Open the list of all digests |
@@ -124,30 +135,29 @@ afresh from the next run on; old digests stay as they are.
 
 ## Choosing the AI model
 
-The `[ai]` section of `config.toml` says whose model does the sorting:
+arXiver asks whose model does the sorting the first time you start it, and
+`p` in the menu asks again. Your answer is kept in the `[ai]` section of
+`config.toml`, where you can also set it by hand:
 
 ```toml
 [ai]
-provider = "anthropic"    # or "openai"
+provider = "anthropic"    # or "openai", or "claude_code"
 ```
 
 Each provider has its own section, `[openai]` and `[anthropic]`, where
 `model` names the model to use. The file lists the usual Claude choices;
 any model your account can use will work.
 
-After changing the provider, start arXiver and press `k` to enter that
-provider's key. The two keys are stored separately, so switching back later
+If you change the provider by hand, start arXiver and press `k` to enter
+that provider's key. The two keys are stored separately, so switching back later
 needs no retyping. The menu shows which model and provider are in use.
 
 ### Without an API key: Claude Code
 
 If Claude Code is installed on your computer and signed in (through a
 company plan, for example), arXiver can sort the papers through it:
-
-```toml
-[ai]
-provider = "claude_code"
-```
+choose "Claude sign-in" when arXiver asks. This is also what
+`config.toml` is set to as it ships (`provider = "claude_code"`).
 
 There is then no key to enter. arXiver runs the `claude` program once per
 paper, and that program uses its own sign-in. Things to know:

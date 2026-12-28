@@ -632,6 +632,86 @@ class ClaudeCode(unittest.TestCase):
         self.assertIn("was not found", str(caught.exception))
 
 
+class ProviderChoice(unittest.TestCase):
+    """The first-run question, and what it writes into config.toml."""
+
+    def setUp(self):
+        import tempfile
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.config = self.folder / "config.toml"
+        shipped = Path(arxiver.__file__).parent / "config.toml"
+        self.config.write_text(shipped.read_text(encoding="utf-8"),
+                               encoding="utf-8")
+        self.setups = []
+        for name, value in (
+                ("CONFIG_PATH", self.config),
+                ("STATE_PATH", self.folder / "state.json"),
+                ("get_api_key", lambda cfg: None),
+                ("setup_key", lambda cfg: self.setups.append(cfg.provider))):
+            patch = mock.patch.object(arxiver, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def choose(self, *typed, **options):
+        import contextlib
+        import io
+        answers = iter(typed)
+        with mock.patch("builtins.input", lambda prompt="": next(answers)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return arxiver.choose_provider(
+                arxiver.load_config(self.config), **options)
+
+    def test_only_the_provider_line_changes(self):
+        before = self.config.read_text(encoding="utf-8")
+        for provider in ("openai", "anthropic", "claude_code"):
+            self.assertEqual(
+                arxiver.set_provider(provider, self.config).provider,
+                provider)
+        after = self.config.read_text(encoding="utf-8")
+        self.assertEqual(after, before.replace(
+            'provider = "' + arxiver._DEFAULTS["ai"]["provider"] + '"',
+            'provider = "claude_code"'))
+        # Other sections' settings are never mistaken for the provider.
+        self.assertEqual(arxiver._with_provider(
+            '[x]\nprovider = "a"\n[ai]\n# note\n[y]\nprovider = "b"\n',
+            "openai"),
+            '[x]\nprovider = "a"\n[ai]\nprovider = "openai"\n# note\n'
+            '[y]\nprovider = "b"\n')
+        self.assertEqual(
+            arxiver._with_provider("[ai]\nprovider = 'x'  # why\n", "openai"),
+            '[ai]\nprovider = "openai"  # why\n')
+        self.assertTrue(arxiver._with_provider('[you]\nname = ""\n', "openai")
+                        .endswith('[ai]\nprovider = "openai"\n'))
+
+    def test_the_question(self):
+        # A wrong answer is asked again; 3 is the OpenAI key.
+        cfg = self.choose("9", "3", first_time=True)
+        self.assertEqual(cfg.provider, "openai")
+        self.assertEqual(arxiver.load_config(self.config).provider, "openai")
+        self.assertEqual(self.setups, ["openai"])
+        self.assertTrue(arxiver._load_state()["provider_chosen"])
+        # Enter keeps the setting, and still counts as an answer.
+        self.assertEqual(self.choose("").provider, "openai")
+        self.assertEqual(self.choose("1").provider, "claude_code")
+
+    def test_closing_the_question_is_not_an_answer(self):
+        def closed(prompt=""):
+            raise EOFError
+        import contextlib
+        import io
+        with mock.patch("builtins.input", closed), \
+                contextlib.redirect_stdout(io.StringIO()):
+            arxiver.choose_provider(arxiver.load_config(self.config))
+        self.assertNotIn("provider_chosen", arxiver._load_state())
+        self.assertEqual(self.setups, [])
+
+    def test_shipped_default(self):
+        self.assertEqual(arxiver.load_config(self.config).provider,
+                         "claude_code")
+
+
 class Output(unittest.TestCase):
     def digest(self, cfg):
         paper = {

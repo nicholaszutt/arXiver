@@ -55,10 +55,11 @@ top_picks_min_score = 7
 #   "anthropic"    Claude, with an Anthropic API key
 #   "claude_code"  Claude, through the Claude Code program and its own
 #                  sign-in: no API key (read the [claude_code] section)
-# The first two each need their own API key (press k in arXiver after
-# changing this).  Each choice has its own section below, where you choose
-# the model.
-provider = "openai"
+# arXiver asks which one you want the first time you start it, and writes
+# your answer here; p in its menu asks again.  The first two each need
+# their own API key (press k in arXiver).  Each choice has its own section
+# below, where you choose the model.
+provider = "claude_code"
 # How many papers to classify at once.  Lower it if you see rate-limit
 # warnings; raise it to make a long catch-up faster.
 parallel_requests = 4

@@ -203,7 +203,7 @@ _DEFAULTS = {
     "digest": {"title": "arXiv digest", "format": "html",
                "open_in_browser": "manual", "top_picks": 5,
                "top_picks_min_score": 7},
-    "ai": {"provider": "openai", "parallel_requests": 4},
+    "ai": {"provider": "claude_code", "parallel_requests": 4},
     "openai": {"model": "gpt-6-luna",
                "base_url": "https://api.openai.com/v1"},
     "anthropic": {"model": "claude-opus-5-6",
@@ -2517,6 +2517,117 @@ def setup_key(cfg):
 
 
 # --------------------------------------------------------------------------
+# Which service sorts the papers
+# --------------------------------------------------------------------------
+
+# In the order they are offered: (provider, what the menu calls it, what
+# the person needs for it).
+PROVIDER_CHOICES = (
+    ("claude_code", "Claude sign-in",
+     "no key: uses Claude Code, signed in on this computer"),
+    ("anthropic", "Claude API key", "a key from Anthropic"),
+    ("openai", "OpenAI API key", "a key from OpenAI"),
+)
+
+_SECTION_LINE = re.compile(r"^[ \t]*\[", re.M)
+_AI_SECTION = re.compile(r"^[ \t]*\[ai\][^\n]*\n", re.M)
+_PROVIDER_LINE = re.compile(
+    r"^([ \t]*provider[ \t]*=[ \t]*)(\"[^\"\n]*\"|'[^'\n]*')", re.M)
+
+
+def _with_provider(text, provider):
+    """The text of config.toml with [ai] provider set to PROVIDER and
+    nothing else changed: the notes and the layout stay as they were."""
+    line = f'provider = "{provider}"\n'
+    section = _AI_SECTION.search(text)
+    if not section:
+        return text.rstrip("\n") + "\n\n\n[ai]\n" + line
+    following = _SECTION_LINE.search(text, section.end())
+    end = following.start() if following else len(text)
+    body, count = _PROVIDER_LINE.subn(
+        lambda found: f'{found.group(1)}"{provider}"',
+        text[section.end():end], count=1)
+    if not count:
+        body = line + body
+    return text[:section.end()] + body + text[end:]
+
+
+def set_provider(provider, path=None):
+    """Write PROVIDER into config.toml.  Returns the settings as they are
+    now, or raises ConfigError and leaves the file alone."""
+    path = CONFIG_PATH if path is None else path
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as error:
+        raise ConfigError(f"could not read {path}: {error}") from None
+    changed = _with_provider(text, provider)
+    try:
+        written = tomllib.loads(changed).get("ai", {}).get("provider")
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(f"config.toml has a typing mistake: {error}") \
+            from None
+    if written != provider:
+        raise ConfigError("could not find the provider line in "
+                          "config.toml; set it there by hand")
+    if changed != text:
+        try:
+            _atomic_write(path, changed)
+        except OSError as error:
+            raise ConfigError(f"could not write {path}: {error}") from None
+    return load_config(path)
+
+
+def _remember_provider_choice():
+    state = _load_state()
+    state["provider_chosen"] = True
+    try:
+        _atomic_json_write(STATE_PATH, state)
+    except OSError:
+        pass  # asked again next time: a nuisance, not a failure
+
+
+def choose_provider(cfg, first_time=False):
+    """Ask which service sorts the papers, write the answer into
+    config.toml and set that service up.  Returns the settings to go on
+    with."""
+    print()
+    if first_time:
+        print(f"Welcome to {APP}. First, how should it reach an AI model "
+              "to sort the papers?")
+    else:
+        print("How should arXiver reach an AI model to sort the papers?")
+    print()
+    for number, (provider, title, needs) in enumerate(PROVIDER_CHOICES, 1):
+        now = "  (the setting now)" if provider == cfg.provider else ""
+        print(f"  {number}  {title + ':':<16} {needs}{now}")
+    print()
+    print("You can change this later: p in the menu, or [ai] provider in "
+          "config.toml.")
+    while True:
+        try:
+            answer = input("Type 1, 2 or 3 (Enter keeps the setting "
+                           "now): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return cfg
+        if answer == "":
+            break
+        if answer in ("1", "2", "3"):
+            provider = PROVIDER_CHOICES[int(answer) - 1][0]
+            try:
+                cfg = set_provider(provider)
+            except ConfigError as error:
+                print(f"That could not be saved: {error}")
+                return cfg
+            break
+        print("Please type 1, 2 or 3.")
+    _remember_provider_choice()
+    if not cfg.needs_key or not get_api_key(cfg):
+        setup_key(cfg)
+    return cfg
+
+
+# --------------------------------------------------------------------------
 # The schedule: hourly triggers, of which only the first after each
 # weekday slot does anything (see is_due)
 # --------------------------------------------------------------------------
@@ -2800,6 +2911,13 @@ def menu():
             cfg, problem = None, str(error)
         state = _load_state()
         last_success = _parse_utc(state.get("last_success"))
+        # A new folder: ask once which service to use, before anything
+        # else.  A folder that has fetched before made its choice long ago.
+        if cfg and not last_success and not state.get("provider_chosen"):
+            cfg = choose_provider(cfg, first_time=True)
+            state = _load_state()
+            if not state.get("provider_chosen"):
+                return EX_OK  # the question was closed, not answered
         scheduled = schedule_status()
         print()
         print(f"{APP}  ({BASE_DIR})")
@@ -2831,6 +2949,8 @@ def menu():
             print("  k      Check the Claude Code sign-in")
         else:
             print(f"  k      Enter or change the {who} API key")
+        print("  p      Choose between Claude sign-in, Claude API key "
+              "and OpenAI API key")
         print(f"  s      Turn the automatic daily fetch "
               f"{'off' if scheduled else 'on'}")
         print("  c      Open the settings file (config.toml)")
@@ -2858,6 +2978,8 @@ def menu():
                 scheduled=False, dry_run=False, since=None, no_delay=True))
         elif choice == "k":
             setup_key(cfg)
+        elif choice == "p":
+            choose_provider(cfg)
         elif choice == "s":
             print((schedule_off() if scheduled else schedule_on())[1])
         else:
