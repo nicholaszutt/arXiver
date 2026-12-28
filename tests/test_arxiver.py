@@ -262,6 +262,21 @@ class Classification(unittest.TestCase):
         self.assertFalse(match("Jungsang Kim", "Jaewan Kim"))
         self.assertFalse(match("Chris Monroe", "Charles Monroe"))
 
+    def test_names_asked_of_arxiv(self):
+        form = arxiver._initials_form
+        self.assertEqual(form("Chris Monroe"), "C. Monroe")
+        self.assertEqual(form("Clemens M. Löschnauer"), "C. M. Löschnauer")
+        self.assertEqual(form("T. H. Taminiau"), "T. H. Taminiau")
+        self.assertEqual(form("Jan van der Meer"), "J. van der Meer")
+        self.assertEqual(form("Madonna"), "Madonna")
+        raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["watched_authors"]["names"] = ["Chris Monroe", "c. monroe",
+                                           "R. Blatt", "Crystal Senko"]
+        self.assertEqual(
+            arxiver._author_search_names(arxiver.Config(raw)),
+            ["Chris Monroe", "C. Monroe", "R. Blatt", "Crystal Senko",
+             "C. Senko"])
+
 
 class Settings(unittest.TestCase):
     def raw(self):

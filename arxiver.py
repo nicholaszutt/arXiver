@@ -151,6 +151,7 @@ ARXIV_TIMEOUT_SECONDS = 45
 ARXIV_MAX_RETRIES = 5
 ARXIV_PAGE_SIZE = 100
 ARXIV_REQUEST_INTERVAL = 3.0
+WATCHED_NAMES_PER_QUERY = 40
 ARXIV_RETRYABLE_HTTP = (408, 429, 500, 502, 503, 504)
 
 AI_TIMEOUT_SECONDS = 90
@@ -1089,6 +1090,29 @@ def _author_matches(configured_name, actual_name):
                 and all(any(same_given_name(ours, theirs)
                             for theirs in actual[:-1])
                         for ours in configured[:-1]))
+
+
+def _initials_form(name):
+    """NAME as it is signed with initials: "Chris Monroe" gives
+    "C. Monroe".  Particles such as van or de stay as they are."""
+    parts = name.split()
+    given = [part if part[:1].islower() or len(part.rstrip(".")) == 1
+             else part[0] + "." for part in parts[:-1]]
+    return " ".join([part if part[:1].islower() or part.endswith(".")
+                     else part + "." for part in given] + parts[-1:])
+
+
+def _author_search_names(cfg):
+    """The names to ask arXiv for.  Its author search finds a name only
+    as it is spelled, so each watched name is asked for as written and
+    with initials; _matching_author then keeps the right people."""
+    names, known = [], set()
+    for name in cfg.watched_authors:
+        for form in (name, _initials_form(name)):
+            if form.casefold() not in known:
+                known.add(form.casefold())
+                names.append(form)
+    return names
 
 
 def _matching_author(cfg, paper):
@@ -2318,23 +2342,30 @@ def run(cfg, args, state, scheduled):
     if cfg.watched_authors:
         log("")
         log("Searching for papers by authors you follow...")
-        query = ("(" + " OR ".join(f'au:"{name}"'
-                                   for name in cfg.watched_authors) +
-                 f") AND {_date_range(window_start, now)}")
+        names = _author_search_names(cfg)
+        found = set()
         try:
-            for paper in fetch_api_query(cfg, query):
-                paper_key = _paper_key(paper["arxiv_id"])
-                if paper_key in seen_watched:
-                    continue
-                paper["watched_name"] = _matching_author(cfg, paper)
-                if not paper["watched_name"]:
-                    continue
-                if (report_from and paper["date"] < report_from
-                        and paper_key not in latest_keys):
-                    baseline_watched.add(paper_key)
-                    continue
-                log(f"  {paper['watched_name']}: {paper['title'][:60]}")
-                watched_papers.append(paper)
+            # Some names at a time, so that no request grows too long.
+            for start in range(0, len(names), WATCHED_NAMES_PER_QUERY):
+                query = ("(" + " OR ".join(
+                    f'au:"{name}"' for name in
+                    names[start:start + WATCHED_NAMES_PER_QUERY]) +
+                    f") AND {_date_range(window_start, now)}")
+                found_papers = fetch_api_query(cfg, query)
+                for paper in found_papers:
+                    paper_key = _paper_key(paper["arxiv_id"])
+                    if paper_key in seen_watched or paper_key in found:
+                        continue
+                    found.add(paper_key)
+                    paper["watched_name"] = _matching_author(cfg, paper)
+                    if not paper["watched_name"]:
+                        continue
+                    if (report_from and paper["date"] < report_from
+                            and paper_key not in latest_keys):
+                        baseline_watched.add(paper_key)
+                        continue
+                    log(f"  {paper['watched_name']}: {paper['title'][:60]}")
+                    watched_papers.append(paper)
         except ArxivUnavailable as error:
             complete = False
             warnings.append(f"The search for authors you follow was "
@@ -2869,7 +2900,8 @@ def _ask_and_save(cfg, question, current, change, allow_none=False):
 def ask_authors(cfg):
     return _ask_and_save(
         cfg, "Whose new papers should always be pointed out to you? Give "
-        "names as\nthey appear on papers; initials are matched too.",
+        "full\nnames; the form with initials (C. Monroe) is searched "
+        "for as well.",
         cfg.watched_authors,
         lambda text, names: _with_list(text, "watched_authors", "names",
                                        names),

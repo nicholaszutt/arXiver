@@ -145,7 +145,10 @@ ones you are most likely to change:
   goes into the first one whose rule fits. `collapsed = true` makes a
   section start folded shut.
 - **`[watched_authors]`**: `names` lists people whose new papers you want
-  flagged, and `heading` is the title of their section.
+  flagged, and `heading` is the title of their section. arXiv finds a name only as it is spelled, so
+  arXiver also searches for each name with initials ("Chris Monroe" finds
+  "C. Monroe" too); a different first name on some papers ("Christopher
+  Monroe") needs an entry of its own.
 
 The file ships with a worked example for trapped-ion quantum computing:
 sections for trap design, two-qubit gates and scaling, and three authors
