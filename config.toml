@@ -112,7 +112,9 @@ command = "claude"
 
 [fetch]
 # The very first run reports this many days, plus arXiv's latest announcement.
-first_run_days = 3
+# 10 days of quant-ph is about 600 papers, each sorted by the AI model:
+# allow for the time and the cost, or lower this before the first run.
+first_run_days = 10
 # After a long break (holiday, laptop off), go back at most this many days.
 max_catchup_days = 30
 # Each run looks this many days before the previous run as well, because

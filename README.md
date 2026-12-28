@@ -86,7 +86,9 @@ Start arXiver the same way each time. The menu shows when it last ran:
 **Fetching by hand.** Each fetch picks up from the last successful one, so
 it does not matter whether you run it daily or after a week away. After a
 long break it goes back at most 30 days. The very first run reports the last
-3 days. Papers are never repeated between digests.
+10 days, which is about 600 papers in quant-ph and takes a while (longest
+through Claude Code); to start smaller, lower `first_run_days` in
+`config.toml` before that run. Papers are never repeated between digests.
 
 **Fetching automatically.** Press `s` and arXiver fetches by itself once per
 weekday, shortly after the hour set in the settings (06:00 UTC unless you

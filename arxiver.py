@@ -211,7 +211,7 @@ _DEFAULTS = {
                   "effort": "low"},
     "claude_code": {"model": "claude-opus-5-6", "effort": "low",
                     "command": "claude"},
-    "fetch": {"first_run_days": 3, "max_catchup_days": 30,
+    "fetch": {"first_run_days": 10, "max_catchup_days": 30,
               "lookback_days": 10},
     "schedule": {"hour_utc": 6, "max_start_delay_minutes": 20},
     "classification": {"reader": "a researcher", "extra_rules": ""},
@@ -2308,8 +2308,10 @@ def run(cfg, args, state, scheduled):
             else:
                 baseline_topics.add(paper_key)
         new_papers = kept
-        log(f"First run: {len(new_papers)} recent papers to report, "
-            f"{len(baseline_topics)} older ones noted as already seen.")
+        log(f"First run: {len(new_papers)} papers to report"
+            + (f"; {len(baseline_topics)} older ones are left out (a first "
+               f"run reports the last {cfg.first_run_days} days only)."
+               if baseline_topics else "."))
 
     # Watched authors -----------------------------------------------------
     watched_papers = []
