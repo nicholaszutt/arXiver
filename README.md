@@ -33,7 +33,10 @@ You need three things:
    when it finishes.
    If `winget` is refused, open PowerShell instead and run
    `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`.
-2. Double-click **arXiver.bat** in this folder. If Windows shows a blue
+2. Double-click **arXiver.bat** in this folder. Windows usually hides the
+   `.bat` ending, so several files there look like they are all called
+   "arXiver": the one to open is the one whose *Type* is **Windows Batch
+   File** (its icon is a small window with gears). If Windows shows a blue
    "Windows protected your PC" box, choose *More info*, then *Run anyway*.
 3. Answer the question about the AI model (type `1`, `2` or `3`). If you
    chose a key, paste it and press Enter.
