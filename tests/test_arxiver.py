@@ -824,7 +824,18 @@ class Output(unittest.TestCase):
         self.assertIn("&middot; Unrelated papers</p>", page)
         org = arxiver.build_org(cfg, digest)
         self.assertIn("* Top picks (3)", org)
-        self.assertIn(":SCORE: 9", org)
+        self.assertRegex(org, r"(?m)^1\. \[9/10\] .+ - \[\[http.+\]\] \(.+\)$")
+        self.assertRegex(org, r"(?m)^3\. \[")
+        long = dict(authors=["A B", "C D", "E F"], url="u",
+                    title="One two [three] four five six")
+        self.assertEqual(arxiver._pick_line(2, 8, long, "S"),
+                         "2. [8/10] A B, E F - "
+                         "[[u][One two (three) four five...]] (S)\n")
+        solo = dict(authors=["A B"], url="u", title="Short title")
+        self.assertEqual(arxiver._pick_line(1, 7, solo, "S"),
+                         "1. [7/10] A B - [[u][Short title]] (S)\n")
+        self.assertIn(":SCORE: 9/10\n", org)
+        self.assertRegex(org, r"(?m)^\*\*\* \[9/10\] \w+ et al\. - ")
         self.assertIn("arxiv.org/html/2612.00002v1", org)
 
         raw = tomllib.loads((Path(arxiver.__file__).parent /

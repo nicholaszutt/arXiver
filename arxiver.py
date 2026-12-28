@@ -1969,10 +1969,13 @@ def update_search(cfg, digest, file_name):
 def _paper_org(paper, watched_name=None):
     first_author = (paper["authors"][0].split()[-1]
                     if paper["authors"] else "Unknown")
+    score = _paper_score(paper)
     if watched_name:
         heading = f"*** {watched_name}: {paper['title']}\n"
     else:
-        heading = f"*** {first_author} et al. - {paper['title']}\n"
+        # The score leads the heading, so it shows with the outline folded.
+        mark = f"[{score}/10] " if score else ""
+        heading = f"*** {mark}{first_author} et al. - {paper['title']}\n"
     url = paper["url"]
     text = heading
     text += ":PROPERTIES:\n"
@@ -1980,8 +1983,8 @@ def _paper_org(paper, watched_name=None):
     text += f":URL: [[{url}][Link to arXiv post.]]\n"
     text += (f":HTML: [[{url.replace('/abs/', '/html/')}]"
              "[Link to arXiv's HTML version.]]\n")
-    if _paper_score(paper):
-        text += f":SCORE: {_paper_score(paper)}\n"
+    if score:
+        text += f":SCORE: {score}/10\n"
     text += f":ARXIV_ID: {paper['arxiv_id']}\n"
     text += f":SUBMITTED: {paper['date']:%Y-%m-%d %H:%M}\n"
     text += f":AUTHORS: {', '.join(paper['authors'])}\n"
@@ -1994,6 +1997,18 @@ def _paper_org(paper, watched_name=None):
     return text
 
 
+def _pick_line(number, score, paper, heading):
+    """One numbered line of the Top picks list in Org: score, first and
+    last author, the start of the title as a link, and the section."""
+    authors = paper["authors"] or ["Unknown"]
+    names = (f"{authors[0]}, {authors[-1]}" if len(authors) > 1
+             else authors[0])
+    words = paper["title"].replace("[", "(").replace("]", ")").split()
+    title = " ".join(words[:5]) + ("..." if len(words) > 5 else "")
+    return (f"{number}. [{score}/10] {names} - "
+            f"[[{paper['url']}][{title}]] ({heading})\n")
+
+
 def build_org(cfg, digest):
     out = [f"#+TITLE: {cfg.title}\n"]
     if cfg.name:
@@ -2004,9 +2019,8 @@ def build_org(cfg, digest):
     picks = top_picks(cfg, digest)
     if picks:
         out.append(f"\n* Top picks ({len(picks)})\n")
-        out += [f"- {_paper_score(paper)}/10 [[{paper['url']}]"
-                f"[{paper['title'].replace('[', '(').replace(']', ')')}]]"
-                f" ({heading})\n" for paper, heading in picks]
+        out += [_pick_line(number, _paper_score(paper), paper, heading)
+                for number, (paper, heading) in enumerate(picks, 1)]
     if cfg.watched_authors:
         out.append(f"\n* {cfg.watched_heading} "
                    f"({len(digest['watched'])})\n")
