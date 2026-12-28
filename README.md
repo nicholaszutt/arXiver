@@ -85,7 +85,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 
 **Fetching by hand.** Each fetch picks up from the last successful one, so
 it does not matter whether you run it daily or after a week away. After a
-long break it goes back at most 14 days. The very first run reports the last
+long break it goes back at most 30 days. The very first run reports the last
 3 days. Papers are never repeated between digests.
 
 **Fetching automatically.** Press `s` and arXiver fetches by itself once per

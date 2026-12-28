@@ -211,11 +211,12 @@ _DEFAULTS = {
                   "effort": "low"},
     "claude_code": {"model": "claude-opus-5-6", "effort": "low",
                     "command": "claude"},
-    "fetch": {"first_run_days": 3, "max_catchup_days": 14,
+    "fetch": {"first_run_days": 3, "max_catchup_days": 30,
               "lookback_days": 10},
     "schedule": {"hour_utc": 6, "max_start_delay_minutes": 20},
     "classification": {"reader": "a researcher", "extra_rules": ""},
-    "watched_authors": {"heading": "Authors you follow", "names": []},
+    "watched_authors": {"heading": "Authors you follow", "names": [],
+                        "after": ""},
 }
 
 
@@ -364,6 +365,27 @@ class Config:
                 "rule": rule,
                 "collapsed": bool(item.get("collapsed", False)),
             })
+
+        # Where the watched authors' section goes: after the category
+        # named in [watched_authors] after or, with none named, after the
+        # sections asked for and before the folded ones at the end (before
+        # the last section if none is folded).
+        after = _norm_label(value("watched_authors", "after"))
+        labels = [_norm_label(c["name"]) for c in self.categories]
+        if after:
+            if after not in labels:
+                raise ConfigError(
+                    "[watched_authors] after should be the name of a "
+                    "[[category]] (or \"\"), but it is "
+                    f"{value('watched_authors', 'after')!r}")
+            self.watched_index = labels.index(after) + 1
+        else:
+            index = len(self.categories)
+            while index and self.categories[index - 1]["collapsed"]:
+                index -= 1
+            if index == len(self.categories):
+                index -= 1
+            self.watched_index = index
 
         self.system_prompt = _build_system_prompt(self)
         self.prompt_hash = hashlib.sha256(
@@ -1716,7 +1738,7 @@ def _paper_html(paper, watched_name=None, section=None, high_score=10):
     if score:
         chip = (f'<span class="score{" high" if score >= high_score else ""}'
                 f'" title="How much this is worth your time, from 1 to 10">'
-                f'{score}/10</span>')
+                f'Relevance {score}/10</span>')
     out.append(f'<h3>{chip}<a href="{_h(url)}">{_h(paper["title"])}</a></h3>')
     out.append(f'<p class="meta">{_h(shown or "Unknown authors")}</p>')
     summary = _analysis_body(paper)
@@ -1762,13 +1784,14 @@ def build_html(cfg, digest):
     picks = top_picks(cfg, digest)
     if picks:
         sections.append(("Top picks", picks, False, False))
-    if cfg.watched_authors:
-        sections.append((cfg.watched_heading, digest["watched"], False,
-                         True))
-    for category in cfg.categories:
-        sections.append((category["heading"],
-                         digest["buckets"][category["name"]],
-                         category["collapsed"], False))
+    for index, category in enumerate(cfg.categories + [None]):
+        if cfg.watched_authors and index == cfg.watched_index:
+            sections.append((cfg.watched_heading, digest["watched"], False,
+                             True))
+        if category:
+            sections.append((category["heading"],
+                             digest["buckets"][category["name"]],
+                             category["collapsed"], False))
     if digest["unclassified"]:
         sections.append(("Unclassified (the analysis failed)",
                          digest["unclassified"], False, False))
@@ -1839,7 +1862,7 @@ _SEARCH_SCRIPT = """
     var article = document.createElement('article');
     article.className = 'paper';
     var heading = add(article, 'h3');
-    if (paper[5]) { add(heading, 'span', 'score', paper[5] + '/10'); }
+    if (paper[5]) { add(heading, 'span', 'score', 'Relevance ' + paper[5] + '/10'); }
     add(heading, 'a', '', paper[1], 'https://arxiv.org/abs/' + paper[0]);
     var names = paper[2].split(', ');
     add(article, 'p', 'meta', names.length > 12 ?
@@ -2027,16 +2050,17 @@ def build_org(cfg, digest):
         out.append(f"\n* Top picks ({len(picks)})\n")
         out += [_pick_line(number, _paper_score(paper), paper, heading)
                 for number, (paper, heading) in enumerate(picks, 1)]
-    if cfg.watched_authors:
-        out.append(f"\n* {cfg.watched_heading} "
-                   f"({len(digest['watched'])})\n")
-        out += [_paper_org(paper, paper.get("watched_name"))
-                for paper in digest["watched"]]
     out.append(f"\n* New papers ({digest['total']} total)\n")
-    for category in cfg.categories:
-        papers = digest["buckets"][category["name"]]
-        out.append(f"** {category['heading']} ({len(papers)})\n")
-        out += [_paper_org(paper) for paper in papers]
+    for index, category in enumerate(cfg.categories + [None]):
+        if cfg.watched_authors and index == cfg.watched_index:
+            out.append(f"** {cfg.watched_heading} "
+                       f"({len(digest['watched'])})\n")
+            out += [_paper_org(paper, paper.get("watched_name"))
+                    for paper in digest["watched"]]
+        if category:
+            papers = digest["buckets"][category["name"]]
+            out.append(f"** {category['heading']} ({len(papers)})\n")
+            out += [_paper_org(paper) for paper in papers]
     if digest["unclassified"]:
         out.append("** Unclassified - analysis failed "
                    f"({len(digest['unclassified'])})\n")

@@ -113,7 +113,7 @@ command = "claude"
 # The very first run reports this many days, plus arXiv's latest announcement.
 first_run_days = 3
 # After a long break (holiday, laptop off), go back at most this many days.
-max_catchup_days = 14
+max_catchup_days = 30
 # Each run looks this many days before the previous run as well, because
 # arXiv often announces a paper days after it was submitted.  Papers that an
 # earlier digest listed are never repeated, so this does not cause
@@ -198,6 +198,11 @@ collapsed = true
 # sign papers; adding the form with initials catches both.  An empty list,
 # names = [], switches this off.
 heading = "Authors you follow"
+# Where their section goes in the digest.  "" puts it after the sections you
+# asked for and before the folded ones at the end.  To put it straight after
+# one particular section, give that [[category]]'s name, for example
+# after = "SCALING".
+after = ""
 names = [
     "Ronald Hanson",
     "R. Hanson",

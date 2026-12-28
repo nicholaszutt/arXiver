@@ -282,7 +282,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(cfg.format, "html")
         self.assertEqual(cfg.provider, "claude_code")
         self.assertEqual(cfg.format, "html")
-        self.assertEqual(cfg.max_catchup_days, 14)
+        self.assertEqual(cfg.max_catchup_days, 30)
         self.assertNotIn("contact", cfg.user_agent)
 
     def test_mistakes_are_explained(self):
@@ -876,10 +876,32 @@ class Output(unittest.TestCase):
         page = arxiver.build_html(cfg, digest)
         headings = __import__("re").findall(r"<h2>(.*?)</h2>", page)
         # A section without a heading of its own shows its name.
-        self.assertEqual(headings, ["Groups I track",
-                                    "Tweezers &amp; lattices", "REST"])
+        # The watched authors come after the sections asked for and
+        # before the folded ones at the end.
+        self.assertEqual(headings, ["Tweezers &amp; lattices",
+                                    "Groups I track", "REST"])
         self.assertIn("<h1>Atoms &amp; light</h1>", page)
-        self.assertIn("* Groups I track (0)", arxiver.build_org(cfg, digest))
+        self.assertIn("** Tweezers & lattices (0)\n** Groups I track (0)\n"
+                      "** REST (0)\n", arxiver.build_org(cfg, digest))
+
+    def test_where_the_watched_authors_go(self):
+        def index(after="", folded=(), count=4):
+            raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+            raw["watched_authors"]["after"] = after
+            raw["category"] = [
+                {"name": f"TOPIC {n}", "rule": "x", "collapsed": n in folded}
+                for n in range(1, count + 1)]
+            return arxiver.Config(raw).watched_index
+        self.assertEqual(index(folded=(3, 4)), 2)
+        self.assertEqual(index(folded=(1, 4)), 3)
+        # Nothing folded: before the last section, which catches the rest.
+        self.assertEqual(index(), 3)
+        self.assertEqual(index(count=1), 0)
+        self.assertEqual(index(after="topic 1", folded=(3, 4)), 1)
+        self.assertEqual(index(after="TOPIC 4"), 4)
+        with self.assertRaises(arxiver.ConfigError):
+            index(after="NOWHERE")
+        self.assertEqual(arxiver.load_config(SHIPPED).watched_index, 3)
 
     def scored(self, cfg, top_picks=None):
         """A digest of five scored papers in two sections."""
@@ -920,7 +942,7 @@ class Output(unittest.TestCase):
         self.assertEqual(page.count(">Paper 2</a>"), 2)
         self.assertEqual(page.count(">Paper 1</a>"), 1)
         self.assertIn('<span class="score high"', page)
-        self.assertIn(">6/10</span>", page)
+        self.assertIn(">Relevance 6/10</span>", page)
         self.assertNotIn("Score:", page)
         self.assertIn("&middot; Unrelated papers</p>", page)
         org = arxiver.build_org(cfg, digest)
