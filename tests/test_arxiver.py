@@ -270,6 +270,8 @@ class Settings(unittest.TestCase):
             lambda raw: raw["anthropic"].update(effort="lots")))
         self.assertIn("[anthropic] model", broken(
             lambda raw: raw["anthropic"].update(model=" ")))
+        self.assertIn("[claude_code] effort", broken(
+            lambda raw: raw["claude_code"].update(effort="lots")))
 
     def test_changing_the_rules_changes_the_cache_key(self):
         raw = self.raw()
@@ -433,6 +435,180 @@ class Providers(unittest.TestCase):
                              "for-anthropic")
         users = {p["keyring_user"] for p in arxiver.PROVIDERS.values()}
         self.assertEqual(len(users), len(arxiver.PROVIDERS))
+
+
+def claude_code_config(**settings):
+    path = Path(arxiver.__file__).parent / "config.toml"
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    raw["ai"]["provider"] = settings.pop("provider", "claude_code")
+    raw["claude_code"].update(settings)
+    return arxiver.Config(raw)
+
+
+def result(text="", **fields):
+    """What `claude -p --output-format json` prints."""
+    return json.dumps({"type": "result", "is_error": False, "result": text,
+                       "stop_reason": "end_turn", "api_error_status": None,
+                       **fields})
+
+
+SIGNED_OUT = ("Failed to authenticate: this login reached its time limit "
+              "and cannot be renewed. Run `claude auth login` to sign in "
+              "again")
+
+
+class ClaudeCode(unittest.TestCase):
+    """The provider that has no key: arXiver runs the claude command."""
+
+    def setUp(self):
+        import tempfile
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.data = Path(folder.name)
+        for name, value in (("log", lambda *a, **k: None),
+                            ("DATA_DIR", self.data)):
+            patch = mock.patch.object(arxiver, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def ask(self, cfg, *outputs):
+        """Classify PAPER with the claude command replaced by OUTPUTS;
+        the answer (or the fatal error) and the calls that were made."""
+        calls, queue = [], list(outputs)
+
+        def run_claude(cfg, arguments, text=None, timeout=None):
+            calls.append((arguments, text))
+            return 0, queue.pop(0)
+
+        stop = mock.Mock()
+        stop.is_set.return_value = False
+        with mock.patch.object(arxiver, "_run_claude", run_claude):
+            try:
+                answer = arxiver.classify_paper(cfg, None, PAPER, stop)
+            except arxiver.FatalAIError as error:
+                answer = error
+        return answer, calls
+
+    def test_settings(self):
+        cfg = claude_code_config(model="claude-haiku-5-5")
+        self.assertEqual((cfg.model, cfg.provider_label, cfg.effort),
+                         ("claude-haiku-5-5", "Claude Code", "low"))
+        self.assertFalse(cfg.needs_key)
+        self.assertTrue(config_for("anthropic").needs_key)
+        # Written with a hyphen, as the program itself is.
+        self.assertEqual(claude_code_config(provider="Claude-Code").provider,
+                         "claude_code")
+        # Same model and rules, different route: classified afresh.
+        self.assertNotEqual(claude_code_config().prompt_hash,
+                            config_for("anthropic").prompt_hash)
+
+    def test_the_command(self):
+        cfg = claude_code_config()
+        answer, calls = self.ask(cfg, result("TRAPPED-IONS\nA summary."))
+        self.assertEqual(answer, "TRAPPED-IONS\nA summary.")
+        (arguments, text), = calls
+        self.assertEqual(text, "Title: A title\n\nAbstract: An abstract.")
+
+        def after(flag):
+            return arguments[arguments.index(flag) + 1]
+
+        self.assertEqual(arguments[0], "-p")
+        self.assertEqual(after("--model"), "claude-opus-5-6")
+        self.assertEqual(after("--effort"), "low")
+        self.assertEqual(after("--tools"), "")
+        self.assertEqual(after("--output-format"), "json")
+        self.assertIn("--no-session-persistence", arguments)
+        prompt = Path(after("--system-prompt-file"))
+        self.assertEqual(prompt.parent, self.data / "claude-code")
+        self.assertEqual(prompt.read_text(encoding="utf-8"),
+                         cfg.system_prompt)
+        _, calls = self.ask(claude_code_config(effort=""), result("X\ny"))
+        self.assertNotIn("--effort", calls[0][0])
+
+    def test_no_answer_is_not_an_answer(self):
+        cfg = claude_code_config()
+        self.assertIsNone(self.ask(cfg, result(""))[0])
+        self.assertIsNone(
+            self.ask(cfg, result("I cannot.", stop_reason="refusal"))[0])
+
+    def test_errors_that_no_retry_can_fix_stop_the_run(self):
+        cfg = claude_code_config()
+        for fields, words in (
+                (dict(text=SIGNED_OUT), "not signed in"),
+                (dict(text="Invalid API key", api_error_status=401),
+                 "not signed in"),
+                (dict(text="There's an issue with the selected model",
+                      api_error_status=404), "cannot use the model"),
+                (dict(text="You've hit your session limit - resets 3pm"),
+                 "usage limit")):
+            answer, calls = self.ask(
+                cfg, result(fields.pop("text"), is_error=True, **fields))
+            self.assertIsInstance(answer, arxiver.FatalAIError, words)
+            self.assertIn(words, str(answer))
+            self.assertEqual(len(calls), 1)
+
+    def test_a_passing_error_is_tried_again(self):
+        answer, calls = self.ask(
+            claude_code_config(),
+            result("Overloaded", is_error=True, api_error_status=529),
+            "not JSON at all",
+            result("UNRELATED\nA summary."))
+        self.assertEqual(answer, "UNRELATED\nA summary.")
+        self.assertEqual(len(calls), 3)
+
+    def test_an_api_key_is_kept_from_the_command(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "a-key",
+                                          "HTTPS_PROXY": "http://proxy"}):
+            env = arxiver._claude_code_env()
+            self.assertEqual(os.environ["ANTHROPIC_API_KEY"], "a-key")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertEqual(env["HTTPS_PROXY"], "http://proxy")
+
+    def test_sign_in_check(self):
+        cfg = claude_code_config()
+
+        def verdict(output, found="/somewhere/claude"):
+            with mock.patch.object(arxiver, "_find_claude",
+                                   lambda cfg: found), \
+                 mock.patch.object(arxiver, "_run_claude",
+                                   lambda *a, **k: (0, output)):
+                return arxiver.check_claude_code(cfg)
+
+        self.assertEqual(verdict('{"loggedIn": true}'), "ok")
+        self.assertEqual(verdict(
+            '{"loggedIn": false, "apiProvider": "firstParty"}'),
+            "signed_out")
+        self.assertEqual(verdict(
+            '{"loggedIn": false, "apiProvider": "bedrock"}'), "unknown")
+        self.assertEqual(verdict("Usage: claude auth"), "unknown")
+        self.assertEqual(verdict("{}", found=None), "missing")
+        with mock.patch.object(arxiver, "check_claude_code",
+                               lambda cfg: "signed_out"):
+            self.assertIn("claude auth login",
+                          arxiver.claude_code_problem(cfg))
+
+    @unittest.skipUnless(os.name == "posix", "uses a shell script")
+    def test_a_real_program_is_run(self):
+        """A stand-in claude program, to check what really reaches it:
+        the paper on standard input, a folder of its own, and no key."""
+        program = self.data / "claude"
+        program.write_text(
+            "#!/bin/sh\n"
+            "paper=$(cat | head -1)\n"
+            "printf '{\"is_error\": false, \"result\": \"%s|%s|%s\"}' "
+            "\"$paper\" \"$(basename \"$PWD\")\" "
+            "\"${ANTHROPIC_API_KEY:-no key}\"\n", encoding="utf-8")
+        program.chmod(0o755)
+        cfg = claude_code_config(command=str(program))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "a-key"}):
+            answer = arxiver.classify_paper(
+                cfg, None, PAPER, threading.Event())
+        self.assertEqual(answer, "Title: A title|claude-code|no key")
+        missing = claude_code_config(command=str(self.data / "nowhere"))
+        self.assertEqual(arxiver.check_claude_code(missing), "missing")
+        with self.assertRaises(arxiver.FatalAIError) as caught:
+            arxiver.classify_paper(missing, None, PAPER, threading.Event())
+        self.assertIn("was not found", str(caught.exception))
 
 
 class Output(unittest.TestCase):

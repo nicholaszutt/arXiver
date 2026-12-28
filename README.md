@@ -14,6 +14,8 @@ You need two things:
 - **An API key** from OpenAI (<https://platform.openai.com/api-keys>) or
   from Anthropic (<https://platform.claude.com/settings/keys>). arXiver
   uses OpenAI unless you change that; see *Choosing the AI model* below.
+  (If you have Claude Code installed and signed in, arXiver can use that
+  instead of a key; see *Without an API key* below.)
 - A free helper tool called **uv**, which fetches the right version of
   Python for arXiver so you do not have to install Python yourself.
 
@@ -113,6 +115,36 @@ After changing the provider, start arXiver and press `k` to enter that
 provider's key. The two keys are stored separately, so switching back later
 needs no retyping. The menu shows which model and provider are in use.
 
+### Without an API key: Claude Code
+
+If Claude Code is installed on your computer and signed in (through a
+company plan, for example), arXiver can sort the papers through it:
+
+```toml
+[ai]
+provider = "claude_code"
+```
+
+There is then no key to enter. arXiver runs the `claude` program once per
+paper, and that program uses its own sign-in. Things to know:
+
+- **Signing in** is done in Claude Code, not in arXiver: open a terminal
+  and run `claude auth login`. The arXiver menu shows whether Claude Code
+  is signed in, and `k` checks it again.
+- **Usage** counts against your Claude plan, like anything else you do in
+  Claude Code. The `[claude_code]` section of `config.toml` lists lighter
+  models.
+- **It is slower**: each paper starts Claude Code afresh, so a normal day
+  takes several minutes.
+- **Sign-ins expire.** When that happens a scheduled run reports that
+  Claude Code is not signed in; sign in again and the next run catches up.
+- **Whose access it is**: this is meant for your own use under your own
+  sign-in. If your Claude access comes from your employer, ask whoever
+  manages it before relying on this.
+- If an `ANTHROPIC_API_KEY` is set on your computer, arXiver hides it from
+  Claude Code for these runs, so that the sign-in is used and the key is
+  not billed.
+
 ## Cost
 
 Each paper is one short request to the AI provider. A normal day in one
@@ -127,6 +159,10 @@ the difference between a provider's largest and smallest model is large.
 - **"... rejected the API key"**: press `k` and enter a working key. The
   key has to belong to the provider named in `[ai]`: an OpenAI key does
   not work for Anthropic, or the other way round.
+- **"Claude Code is not signed in"** or **"... was not found"** (only
+  with `provider = "claude_code"`): open a terminal and run
+  `claude auth login`, or install Claude Code. If it is installed but not
+  found, put its full path in `[claude_code] command` in `config.toml`.
 - **Nothing happens on a schedule**: start arXiver and check that the menu
   says *Automatic daily fetch: on*.
 - **Anything else**: `data/arxiver.log` records every run. Send that file

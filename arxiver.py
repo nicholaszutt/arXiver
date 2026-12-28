@@ -86,8 +86,10 @@ LOCK_PATH = DATA_DIR / "run.lock"
 
 KEYRING_SERVICE = "arxiver"
 
-# The services that can do the classification.  Each has its own key, kept
-# under its own name, so switching back and forth loses nothing.
+# The services that can do the classification.  OpenAI and Anthropic each
+# have their own key, kept under its own name, so switching back and forth
+# loses nothing.  Claude Code has no key ("env" is None): arXiver runs the
+# `claude` command, which uses the sign-in that command already has.
 PROVIDERS = {
     "openai": {
         "label": "OpenAI",
@@ -100,6 +102,12 @@ PROVIDERS = {
         "env": "ANTHROPIC_API_KEY",
         "keyring_user": "anthropic-api-key",
         "keys_url": "https://platform.claude.com/settings/keys",
+    },
+    "claude_code": {
+        "label": "Claude Code",
+        "env": None,
+        "keyring_user": None,
+        "keys_url": None,
     },
 }
 ANTHROPIC_API_VERSION = "2026-10-21"
@@ -144,6 +152,8 @@ ARXIV_RETRYABLE_HTTP = (408, 429, 500, 502, 503, 504)
 
 AI_TIMEOUT_SECONDS = 90
 AI_ATTEMPTS = 4
+# One run of the `claude` command: it has to start up as well as answer.
+CLAUDE_CODE_TIMEOUT_SECONDS = 180
 
 LOCK_STALE_SECONDS = 3 * 3600
 LOG_MAX_BYTES = 2_000_000
@@ -195,6 +205,8 @@ _DEFAULTS = {
     "anthropic": {"model": "claude-opus-5-6",
                   "base_url": "https://api.anthropic.com/v1",
                   "effort": "low"},
+    "claude_code": {"model": "claude-opus-5-6", "effort": "low",
+                    "command": "claude"},
     "fetch": {"first_run_days": 3, "max_catchup_days": 14,
               "lookback_days": 10},
     "schedule": {"hour_utc": 6, "max_start_delay_minutes": 20},
@@ -263,31 +275,41 @@ class Config:
             raise ConfigError('[digest] open_in_browser should be "manual", '
                               '"always" or "never"')
 
-        self.provider = value("ai", "provider").strip().lower()
+        self.provider = (value("ai", "provider").strip().lower()
+                         .replace("-", "_"))
         if self.provider not in PROVIDERS:
             raise ConfigError(
-                '[ai] provider should be "openai" or "anthropic", but it '
-                f"is {self.provider!r}")
+                '[ai] provider should be "openai", "anthropic" or '
+                f'"claude_code", but it is {self.provider!r}')
         self.provider_label = PROVIDERS[self.provider]["label"]
+        self.needs_key = PROVIDERS[self.provider]["env"] is not None
         self.parallel_requests = number("ai", "parallel_requests", 1, 16)
-        # Both sections are checked, so a mistake in the one not in use
-        # shows up now and not on the day somebody switches.
+        # Every section is checked, so a mistake in one not in use shows
+        # up now and not on the day somebody switches.
         for section in PROVIDERS:
             model = value(section, "model").strip()
-            base_url = value(section, "base_url").strip().rstrip("/")
             if not model:
                 raise ConfigError(f"[{section}] model is empty")
-            if not base_url.startswith(("https://", "http://")):
-                raise ConfigError(
-                    f"[{section}] base_url should start with https://")
+            base_url = ""
+            if "base_url" in _DEFAULTS[section]:
+                base_url = value(section, "base_url").strip().rstrip("/")
+                if not base_url.startswith(("https://", "http://")):
+                    raise ConfigError(
+                        f"[{section}] base_url should start with https://")
             if section == self.provider:
                 self.model, self.base_url = model, base_url
-        self.effort = value("anthropic", "effort").strip().lower()
-        if self.effort not in ANTHROPIC_EFFORTS:
-            raise ConfigError(
-                '[anthropic] effort should be "low", "medium", "high", '
-                '"xhigh" or "max" (or "" to leave it out), but it is '
-                f"{self.effort!r}")
+        efforts = {}
+        for section in ("anthropic", "claude_code"):
+            efforts[section] = value(section, "effort").strip().lower()
+            if efforts[section] not in ANTHROPIC_EFFORTS:
+                raise ConfigError(
+                    f'[{section}] effort should be "low", "medium", "high", '
+                    '"xhigh" or "max" (or "" to leave it out), but it is '
+                    f"{efforts[section]!r}")
+        # The effort of the service in use; OpenAI has no such setting.
+        self.effort = efforts.get(self.provider, "")
+        self.claude_command = (value("claude_code", "command").strip()
+                               or "claude")
 
         self.lookback_days = number("fetch", "lookback_days", 0, 30)
         self.max_catchup_days = number("fetch", "max_catchup_days", 1, 60)
@@ -1199,9 +1221,182 @@ def _answer_text(cfg, answer, paper):
                    if block.get("type") == "text").strip() or None
 
 
+# --------------------------------------------------------------------------
+# Claude Code: no key.  arXiver runs the `claude` command once per paper,
+# under whatever sign-in that command has on this computer.
+# --------------------------------------------------------------------------
+
+_claude_code_lock = threading.Lock()
+
+
+def _find_claude(cfg):
+    """Full path of the Claude Code command, or None."""
+    command = cfg.claude_command
+    if os.sep in command or (os.altsep and os.altsep in command):
+        path = Path(command).expanduser()
+        return str(path) if path.is_file() else None
+    extra = [Path.home() / ".claude" / "local"]
+    if os.environ.get("APPDATA"):
+        extra.append(Path(os.environ["APPDATA"]) / "npm")
+    return _find_program(command, extra)
+
+
+def _claude_code_env():
+    """The environment for the claude command.  It would use an API key
+    found there in place of the sign-in, and bill that key, so the key
+    is left out."""
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    return env
+
+
+def _run_claude(cfg, arguments, text=None,
+                timeout=CLAUDE_CODE_TIMEOUT_SECONDS):
+    """(exit status, standard output) of one claude command."""
+    program = _find_claude(cfg)
+    if not program:
+        raise FatalAIError(claude_code_problem(cfg))
+    # A folder of its own, so that no project's instructions or settings
+    # are picked up from wherever arXiver happens to be.
+    folder = DATA_DIR / "claude-code"
+    folder.mkdir(parents=True, exist_ok=True)
+    done = subprocess.run(
+        [program] + arguments, input=text, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout, check=False,
+        cwd=folder, env=_claude_code_env(),
+        # On Windows a scheduled run has no console; without this every
+        # paper would flash one up.
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return done.returncode, done.stdout
+
+
+def check_claude_code(cfg):
+    """'ok', 'missing' (no claude command), 'signed_out' or 'unknown'
+    (could not tell).  Costs nothing: no request goes to a model."""
+    if not _find_claude(cfg):
+        return "missing"
+    try:
+        _, output = _run_claude(cfg, ["auth", "status", "--json"],
+                                timeout=30)
+        status = json.loads(output)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown"
+    if not isinstance(status, dict) or "loggedIn" not in status:
+        return "unknown"
+    if status["loggedIn"]:
+        return "ok"
+    # Reached through a cloud provider there is no sign-in to report.
+    if status.get("apiProvider", "firstParty") != "firstParty":
+        return "unknown"
+    return "signed_out"
+
+
+def claude_code_problem(cfg):
+    """What stops the Claude Code provider from working, as a sentence or
+    two for the user, or None if nothing is known to be wrong."""
+    verdict = check_claude_code(cfg)
+    if verdict == "missing":
+        return (f"The Claude Code command ({cfg.claude_command!r}) was not "
+                "found. Install Claude Code, or give its full path as "
+                "[claude_code] command in config.toml.")
+    if verdict == "signed_out":
+        return ("Claude Code is not signed in. Open a terminal, run "
+                "\"claude auth login\", sign in, then start arXiver again.")
+    return None
+
+
+def _claude_code_prompt_file(cfg):
+    """The instructions go to the claude command in a file: they are too
+    long, and too full of quotes and line breaks, to pass as an argument
+    on every system."""
+    path = DATA_DIR / "claude-code" / "system-prompt.txt"
+    with _claude_code_lock:
+        try:
+            if path.read_text(encoding="utf-8") == cfg.system_prompt:
+                return path
+        except (OSError, ValueError):
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(cfg.system_prompt, encoding="utf-8")
+    return path
+
+
+def _classify_with_claude_code(cfg, paper, stop):
+    """classify_paper for the Claude Code provider."""
+    question = (f"Title: {paper['title']}\n\n"
+                f"Abstract: {paper['abstract']}")
+    arguments = [
+        "-p", "--model", cfg.model,
+        # Replaces Claude Code's own instructions for programming work.
+        "--system-prompt-file", str(_claude_code_prompt_file(cfg)),
+        # A plain question and answer: no tools, no saved session, and
+        # none of the user's own Claude Code add-ons or instructions.
+        "--tools", "", "--output-format", "json",
+        "--no-session-persistence", "--strict-mcp-config",
+        "--disable-slash-commands", "--setting-sources", "project",
+    ]
+    if cfg.effort:
+        arguments += ["--effort", cfg.effort]
+    for attempt in range(AI_ATTEMPTS):
+        if stop.is_set():
+            return None
+        delay = 10 * (2**attempt)
+        output = ""
+        try:
+            _, output = _run_claude(cfg, arguments, question)
+            answer = json.loads(output)
+            if not isinstance(answer, dict):
+                raise ValueError("not a result")
+        except subprocess.TimeoutExpired:
+            problem = (f"no answer within {CLAUDE_CODE_TIMEOUT_SECONDS} "
+                       "seconds")
+        except (OSError, subprocess.SubprocessError) as error:
+            problem = error
+        except ValueError:
+            problem = ("unexpected answer: "
+                       + (_clean_space(output)[:200] or "nothing"))
+        else:
+            text = str(answer.get("result") or "").strip()
+            if not answer.get("is_error"):
+                if answer.get("stop_reason") == "refusal" or not text:
+                    log("Warning: the model gave no answer for "
+                        f"{paper['arxiv_id']}.")
+                    return None
+                return text
+            status = answer.get("api_error_status")
+            lowered = text.lower()
+            if (status in (401, 403) or "authenticate" in lowered
+                    or "auth login" in lowered or "/login" in lowered):
+                raise FatalAIError(
+                    "Claude Code is not signed in (open a terminal and "
+                    f"run \"claude auth login\"): {text}")
+            if status == 404 or "selected model" in lowered:
+                raise FatalAIError(
+                    f"Claude Code cannot use the model {cfg.model!r} (see "
+                    f"[claude_code] in config.toml): {text}")
+            if "limit" in lowered and any(
+                    words in lowered for words in (
+                        "usage limit", "session limit", "weekly limit",
+                        "hit your", "resets")):
+                raise FatalAIError(
+                    f"The Claude plan is at its usage limit: {text}")
+            if status == 400:
+                raise FatalAIError(
+                    "Claude did not accept the request (see [claude_code] "
+                    f"in config.toml): {text}")
+            problem = text or "an error with no explanation"
+        if attempt + 1 < AI_ATTEMPTS:
+            log(f"Warning: Claude Code: {problem}; retrying "
+                f"{paper['arxiv_id']} in {delay:.0f}s...")
+            stop.wait(delay)
+    return None
+
+
 def classify_paper(cfg, key, paper, stop):
     """The model's two-line answer for PAPER, or None if it could not be
     obtained.  Raises FatalAIError when no paper can succeed."""
+    if not cfg.needs_key:
+        return _classify_with_claude_code(cfg, paper, stop)
     who = cfg.provider_label
     fallbacks = _wants_fallbacks(cfg)
     path, payload, beta = _classification_request(cfg, paper, fallbacks)
@@ -1697,7 +1892,14 @@ def run(cfg, args, state, scheduled):
         return EX_TEMPFAIL
 
     key = None
-    if not args.dry_run:
+    if not args.dry_run and not cfg.needs_key:
+        problem = claude_code_problem(cfg)
+        if problem:
+            log(f"Error: {problem}")
+            _notify(state, slot, "ai", problem.split(". ")[0] + ".",
+                    scheduled)
+            return EX_FAILED
+    elif not args.dry_run:
         who = cfg.provider_label
         key = get_api_key(cfg)
         if not key and not scheduled and _interactive():
@@ -1995,9 +2197,17 @@ def cmd_run(cfg, args):
 
 def setup_key(cfg):
     """Ask for the key of the service in use, check it, store it.  Returns
-    the key, or None if nothing usable was entered."""
+    the key, or None if nothing usable was entered.  (Claude Code has no
+    key: its sign-in is checked instead.)"""
     who = cfg.provider_label
     print()
+    if not cfg.needs_key:
+        print("With provider = \"claude_code\" there is no API key: arXiver "
+              "uses the\nClaude Code sign-in on this computer.")
+        problem = claude_code_problem(cfg)
+        print(problem or "Claude Code is installed, and nothing looks wrong "
+              "with its sign-in.")
+        return None if problem else "signed-in"
     print(f"Paste your {who} API key and press Enter. Nothing appears while")
     print("you paste or type: that is deliberate, so the key stays off the")
     print(f"screen. Keys are made at {PROVIDERS[cfg.provider]['keys_url']}")
@@ -2039,17 +2249,25 @@ _LAUNCHD_LABEL = "com.arxiver.digest"
 _WINDOWS_TASK = "arXiver"
 
 
-def _find_uv(name="uv"):
-    exe = name + (".exe" if os.name == "nt" else "")
+def _find_program(name, extra=()):
+    """Full path of a command: on the PATH, or in one of the folders
+    where installers put things (a scheduled run has a short PATH)."""
     found = shutil.which(name)
     if found:
         return found
+    suffixes = (".exe", ".cmd") if os.name == "nt" else ("",)
     for folder in (Path.home() / ".local" / "bin",
                    Path.home() / ".cargo" / "bin",
-                   Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
-        if (folder / exe).is_file():
-            return str(folder / exe)
+                   Path("/opt/homebrew/bin"), Path("/usr/local/bin"),
+                   *extra):
+        for suffix in suffixes:
+            if (folder / (name + suffix)).is_file():
+                return str(folder / (name + suffix))
     return None
+
+
+def _find_uv(name="uv"):
+    return _find_program(name)
 
 
 def _scheduled_command():
@@ -2317,8 +2535,14 @@ def menu():
         who = cfg.provider_label if cfg else "API"
         if cfg:
             print(f"  AI model:              {cfg.model} ({who})")
+        if cfg and cfg.needs_key:
             print(f"  {who + ' API key:':<23}" +
                   ("stored" if get_api_key(cfg) else "not entered yet"))
+        elif cfg:
+            print("  Claude Code sign-in:   " + {
+                "ok": "signed in", "signed_out": "not signed in",
+                "missing": "Claude Code not found",
+                "unknown": "could not check"}[check_claude_code(cfg)])
         print("  Automatic daily fetch: " + ("on" if scheduled else "off"))
         moved = state.get("schedule_folder")
         if scheduled and moved and moved != str(BASE_DIR):
@@ -2326,7 +2550,10 @@ def menu():
                   "turned on.\n  Turn it off and on again to repair it.")
         print()
         print("  Enter  Fetch new papers now")
-        print(f"  k      Enter or change the {who} API key")
+        if cfg and not cfg.needs_key:
+            print("  k      Check the Claude Code sign-in")
+        else:
+            print(f"  k      Enter or change the {who} API key")
         print(f"  s      Turn the automatic daily fetch "
               f"{'off' if scheduled else 'on'}")
         print("  c      Open the settings file (config.toml)")

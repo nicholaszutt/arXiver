@@ -42,9 +42,14 @@ open_in_browser = "manual"
 
 
 [ai]
-# Which company's model sorts the papers: "openai" or "anthropic".
-# Each needs its own API key (press k in arXiver after changing this), and
-# each has its own section below, where you choose the model.
+# What sorts the papers:
+#   "openai"       OpenAI's models, with an OpenAI API key
+#   "anthropic"    Claude, with an Anthropic API key
+#   "claude_code"  Claude, through the Claude Code program and its own
+#                  sign-in: no API key (read the [claude_code] section)
+# The first two each need their own API key (press k in arXiver after
+# changing this).  Each choice has its own section below, where you choose
+# the model.
 provider = "openai"
 # How many papers to classify at once.  Lower it if you see rate-limit
 # warnings; raise it to make a long catch-up faster.
@@ -72,6 +77,27 @@ model = "claude-opus-5-6"
 effort = "low"
 # Only change this if you reach Claude through a gateway somewhere else.
 base_url = "https://api.anthropic.com/v1"
+
+
+# Used when provider = "claude_code".  There is no API key: arXiver runs
+# the Claude Code program once per paper, and that program uses the Claude
+# sign-in it already has on this computer (a company plan, for example).
+#   - Claude Code has to be installed and signed in.  To sign in, open a
+#     terminal and run:  claude auth login
+#   - The papers count against your Claude plan's usage, like anything
+#     else you do in Claude Code.
+#   - This is for your own use under your own sign-in.  If your Claude
+#     access comes from your employer, ask whoever manages it first.
+#   - It is slower than the other two: allow several minutes for a day.
+[claude_code]
+# "claude-opus-5-6", "claude-sonnet-5-6" or "claude-haiku-5-5" (each lighter
+# on your plan's limits than the one before), or any name Claude Code takes.
+model = "claude-opus-5-6"
+# As in [anthropic]: "low" is plenty for sorting abstracts.
+effort = "low"
+# The program to run.  Give its full path here if arXiver says it cannot
+# find Claude Code.
+command = "claude"
 
 
 [fetch]
