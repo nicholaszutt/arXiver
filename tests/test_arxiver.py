@@ -220,7 +220,28 @@ class Classification(unittest.TestCase):
                       prompt)
         self.assertIn("5. UNRELATED: everything else", prompt)
         self.assertIn("Strict tests:", prompt)
+        self.assertIn('Line 2: "Score: " and a whole number', prompt)
         self.assertTrue(prompt.rstrip().endswith('"This paper discusses".'))
+
+    def test_score(self):
+        cases = {
+            "TRAPPED-IONS\nScore: 8\nThis paper discusses gates.": 8,
+            "TRAPPED-IONS\n**Score:** 10/10\nThis paper...": 10,
+            "TRAPPED-IONS\nLine 2: Score: 3\nThis paper...": 3,
+            "TRAPPED-IONS\n7\nThis paper...": 7,
+            "TRAPPED-IONS\nScore: 0\nThis paper...": None,
+            "TRAPPED-IONS\nScore: 11\nThis paper...": None,
+            # A number in the summary, or on the category line, is no score.
+            "TRAPPED-IONS\nThis paper discusses 5 gates.": None,
+            "9\nThis paper discusses gates.": None,
+            None: None,
+        }
+        for answer, expected in cases.items():
+            self.assertEqual(arxiver.score_of(answer), expected, answer)
+        paper = {"analysis": "UNRELATED\nScore: 2\nThis paper discusses\n"
+                             "stars."}
+        self.assertEqual(arxiver._analysis_body(paper),
+                         "This paper discusses stars.")
 
     def test_author_matching(self):
         match = arxiver._author_matches
@@ -636,6 +657,13 @@ class Output(unittest.TestCase):
         self.assertNotIn("<for>", page)
         self.assertIn("Something &lt;odd&gt;.", page)
         self.assertIn('href="https://arxiv.org/pdf/2612.41438v1"', page)
+        self.assertIn('<a href="https://arxiv.org/abs/2612.41438v1">Abstract'
+                      "</a>", page)
+        self.assertIn('<a href="https://arxiv.org/html/2612.41438v1">HTML'
+                      "</a>", page)
+        # The paper has no score, so there is no chip and no top pick.
+        self.assertNotIn('class="score', page)
+        self.assertNotIn("Top picks", page)
         self.assertIn("This paper discusses gates.", page)
         self.assertNotIn("TRAPPED-IONS\n", page)
         self.assertIn('<span class="badge">Chris Monroe</span>', page)
@@ -671,6 +699,66 @@ class Output(unittest.TestCase):
                                     "Tweezers &amp; lattices", "REST"])
         self.assertIn("<h1>Atoms &amp; light</h1>", page)
         self.assertIn("* Groups I track (0)", arxiver.build_org(cfg, digest))
+
+    def scored(self, cfg, top_picks=None):
+        """A digest of five scored papers in two sections."""
+        def paper(number, name, score):
+            return {"title": f"Paper {number}", "authors": ["Ada Lovelace"],
+                    "date": utc(2026, 12, 24, 18),
+                    "arxiv_id": f"2612.0000{number}v1",
+                    "url": f"https://arxiv.org/abs/2612.0000{number}v1",
+                    "abstract": "An abstract.",
+                    "analysis": f"{name}\nScore: {score}\nThis paper "
+                                f"discusses thing {number}."}
+        buckets = {c["name"]: [] for c in cfg.categories}
+        buckets["TRAPPED-IONS"] = arxiver._by_score([
+            paper(1, "TRAPPED-IONS", 6), paper(2, "TRAPPED-IONS", 9),
+            paper(3, "TRAPPED-IONS", 7)])
+        buckets["UNRELATED"] = [paper(4, "UNRELATED", 8),
+                                paper(5, "UNRELATED", 1)]
+        return {"now": utc(2026, 12, 26, 9), "coverage": "Coverage.",
+                "warnings": [], "buckets": buckets, "unclassified": [],
+                "watched": [], "total": 5}
+
+    def test_top_picks_and_order(self):
+        cfg = shipped_config()
+        digest = self.scored(cfg)
+        self.assertEqual(
+            [p["title"] for p in digest["buckets"]["TRAPPED-IONS"]],
+            ["Paper 2", "Paper 3", "Paper 1"])
+        picks = arxiver.top_picks(cfg, digest)
+        self.assertEqual(
+            [(p["title"], heading) for p, heading in picks],
+            [("Paper 2", "Trapped-ion papers"),
+             ("Paper 4", "Unrelated papers"),
+             ("Paper 3", "Trapped-ion papers")])
+        page = arxiver.build_html(cfg, digest)
+        headings = __import__("re").findall(r"<h2>(.*?)</h2>", page)
+        self.assertEqual(headings[0], "Top picks")
+        # Three picks, each shown again in its own section.
+        self.assertEqual(page.count(">Paper 2</a>"), 2)
+        self.assertEqual(page.count(">Paper 1</a>"), 1)
+        self.assertIn('<span class="score high"', page)
+        self.assertIn(">6/10</span>", page)
+        self.assertNotIn("Score:", page)
+        self.assertIn("&middot; Unrelated papers</p>", page)
+        org = arxiver.build_org(cfg, digest)
+        self.assertIn("* Top picks (3)", org)
+        self.assertIn(":SCORE: 9", org)
+        self.assertIn("arxiv.org/html/2612.00002v1", org)
+
+        raw = tomllib.loads((Path(arxiver.__file__).parent /
+                             "config.toml").read_text(encoding="utf-8"))
+        raw["digest"]["top_picks"] = 0
+        off = arxiver.Config(raw)
+        self.assertEqual(arxiver.top_picks(off, digest), [])
+        self.assertNotIn("Top picks", arxiver.build_html(off, digest))
+        raw["digest"]["top_picks"] = 1
+        raw["digest"]["top_picks_min_score"] = 10
+        self.assertEqual(arxiver.top_picks(arxiver.Config(raw), digest), [])
+        raw["digest"]["top_picks_min_score"] = 11
+        with self.assertRaises(arxiver.ConfigError):
+            arxiver.Config(raw)
 
     def test_org(self):
         cfg = shipped_config()

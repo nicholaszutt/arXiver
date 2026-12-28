@@ -39,6 +39,14 @@ format = "html"
 #   "always"  also after automatic (scheduled) runs
 #   "never"
 open_in_browser = "manual"
+# The model gives every paper a score from 1 to 10 for how much you would
+# want to read it.  Each section lists its best-scored papers first, and
+# the digest opens with the best few of the whole day.
+# How many papers "Top picks" may hold.  0 leaves that section out.
+top_picks = 5
+# A paper needs at least this score to be a top pick, so a thin day has few
+# picks or none.
+top_picks_min_score = 7
 
 
 [ai]
@@ -151,7 +159,8 @@ Strict tests:
 #   name       what the model answers with; keep it short and in capitals
 #   heading    the section title in the digest
 #   rule       plain English: what belongs here
-#   collapsed  true = the section starts folded shut in the digest
+#   collapsed  true = the section starts folded shut in the digest, showing
+#              only its title and how many papers it holds; click to open
 # The last category should catch everything else.
 
 [[category]]

@@ -77,6 +77,16 @@ background programs there.
 
 Digests are saved in `summaries/`; `summaries/index.html` lists them all.
 
+**Reading a digest.** Every paper has a score from 1 to 10: the model's
+estimate of how much you would want to read it. A digest opens with **Top
+picks**, the best-scored papers of the day from any section, and each
+section lists its best-scored papers first. Sections you marked as
+`collapsed` show only their title and a count until you click them. Under
+each paper are links to its arXiv abstract page, its PDF and arXiv's HTML
+version (arXiv has no HTML version of some papers, mostly older ones or
+ones submitted as a PDF only; the link then leads to a "not available"
+page).
+
 ## Making it yours
 
 Press `c` to open `config.toml`. The notes inside explain each setting. The
@@ -85,6 +95,9 @@ ones you are most likely to change:
 - **`[arxiv] categories`**: which parts of arXiv to read. List one or
   several, for example `["quant-ph", "physics.atom-ph"]`.
 - **`[digest] title`**: the title at the top of each digest.
+- **`[digest] top_picks`** and **`top_picks_min_score`**: how many papers
+  the Top picks section may hold (0 leaves it out), and the score a paper
+  needs to get in.
 - **`[classification] reader`**: one sentence about who the digest is for.
 - **`[[category]]` blocks**: the sections of your digest. Each has a `name`,
   a `heading` (the section title you see), and a plain-English `rule` for

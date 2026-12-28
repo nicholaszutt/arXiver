@@ -198,7 +198,8 @@ _DEFAULTS = {
     "you": {"name": "", "contact_email": ""},
     "arxiv": {"categories": ["quant-ph"]},
     "digest": {"title": "arXiv digest", "format": "html",
-               "open_in_browser": "manual"},
+               "open_in_browser": "manual", "top_picks": 5,
+               "top_picks_min_score": 7},
     "ai": {"provider": "openai", "parallel_requests": 4},
     "openai": {"model": "gpt-6-luna",
                "base_url": "https://api.openai.com/v1"},
@@ -274,6 +275,10 @@ class Config:
         if self.open_in_browser not in ("manual", "always", "never"):
             raise ConfigError('[digest] open_in_browser should be "manual", '
                               '"always" or "never"')
+
+        self.top_picks = number("digest", "top_picks", 0, 50)
+        self.top_picks_min_score = number("digest", "top_picks_min_score",
+                                          1, 10)
 
         self.provider = (value("ai", "provider").strip().lower()
                          .replace("-", "_"))
@@ -420,9 +425,13 @@ def _build_system_prompt(cfg):
         lines += ["", cfg.extra_rules]
     lines += [
         "",
-        "Reply in exactly two lines:",
+        "Reply in exactly three lines:",
         "Line 1: the category name only, exactly as written above.",
-        'Line 2: a one- or two-sentence summary starting with "This paper '
+        'Line 2: "Score: " and a whole number from 1 to 10 for how much '
+        "this reader would want to read the paper: 10 is essential to "
+        "their own work, 7 is well worth their time, 4 is background, 1 is "
+        "of no interest. Use the whole range; most papers are not a 10.",
+        'Line 3: a one- or two-sentence summary starting with "This paper '
         'discusses".',
     ]
     return "\n".join(lines)
@@ -1393,7 +1402,7 @@ def _classify_with_claude_code(cfg, paper, stop):
 
 
 def classify_paper(cfg, key, paper, stop):
-    """The model's two-line answer for PAPER, or None if it could not be
+    """The model's three-line answer for PAPER, or None if it could not be
     obtained.  Raises FatalAIError when no paper can succeed."""
     if not cfg.needs_key:
         return _classify_with_claude_code(cfg, paper, stop)
@@ -1535,11 +1544,54 @@ def category_of(analysis, names):
     return None
 
 
+# A line that holds the score and nothing else: "Score: 8", "8/10", ...
+_SCORE_LINE = re.compile(
+    r"^\W*(?:line\s*2\W*)?(?:score\W*)?(\d{1,2})(?:\s*/\s*10)?\W*$",
+    re.IGNORECASE)
+
+
+def _answer_lines(analysis):
+    return [line.strip() for line in str(analysis or "").splitlines()
+            if line.strip()]
+
+
+def score_of(analysis):
+    """The 1-10 score in the model's answer, or None if it gave none."""
+    for line in _answer_lines(analysis)[1:]:
+        found = _SCORE_LINE.match(line)
+        if found:
+            score = int(found.group(1))
+            return score if 1 <= score <= 10 else None
+    return None
+
+
+def _paper_score(paper):
+    return score_of(paper.get("analysis"))
+
+
+def _by_score(papers):
+    """PAPERS with the highest score first; ties keep their order."""
+    return sorted(papers, key=lambda paper: -(_paper_score(paper) or 0))
+
+
 def _analysis_body(paper):
-    """The model's summary: its answer without the category line."""
-    lines = [line.strip() for line in paper.get("analysis", "").splitlines()
-             if line.strip()]
-    return " ".join(lines[1:])
+    """The model's summary: its answer without the category and score
+    lines."""
+    return " ".join(line for line in _answer_lines(paper.get("analysis"))[1:]
+                    if not _SCORE_LINE.match(line))
+
+
+def top_picks(cfg, digest):
+    """[(paper, section heading)]: the best-scored papers of the digest,
+    across all sections."""
+    if not cfg.top_picks:
+        return []
+    found = [(paper, category["heading"])
+             for category in cfg.categories
+             for paper in digest["buckets"][category["name"]]
+             if (_paper_score(paper) or 0) >= cfg.top_picks_min_score]
+    found.sort(key=lambda pick: -_paper_score(pick[0]))
+    return found[:cfg.top_picks]
 
 
 # --------------------------------------------------------------------------
@@ -1584,6 +1636,10 @@ details.section > summary h2 { display: inline; margin: 0;
 .paper p { margin: .3rem 0; }
 .badge { display: inline-block; background: var(--accent); color: var(--bg);
   border-radius: 4px; padding: 0 .45rem; font-size: .8rem; font-weight: 600; }
+.score { float: right; margin-left: .6rem; border: 1px solid var(--line);
+  border-radius: 4px; padding: 0 .4rem; font-size: .8rem; font-weight: 600;
+  color: var(--muted); background: var(--soft); }
+.score.high { color: var(--accent); border-color: var(--accent); }
 .meta, .links { color: var(--muted); font-size: .86rem; }
 .summary { font-size: .96rem; }
 details.abstract > summary { cursor: pointer; color: var(--muted);
@@ -1610,7 +1666,7 @@ def _page(title, body):
             f"<body>\n<main>\n{body}\n</main>\n</body>\n</html>\n")
 
 
-def _paper_html(paper, watched_name=None):
+def _paper_html(paper, watched_name=None, section=None, high_score=10):
     authors = paper["authors"]
     shown = ", ".join(authors[:12])
     if len(authors) > 12:
@@ -1619,23 +1675,35 @@ def _paper_html(paper, watched_name=None):
     out = ['<article class="paper">']
     if watched_name:
         out.append(f'<p><span class="badge">{_h(watched_name)}</span></p>')
-    out.append(f'<h3><a href="{_h(url)}">{_h(paper["title"])}</a></h3>')
+    score = _paper_score(paper)
+    chip = ""
+    if score:
+        chip = (f'<span class="score{" high" if score >= high_score else ""}'
+                f'" title="How much this is worth your time, from 1 to 10">'
+                f'{score}/10</span>')
+    out.append(f'<h3>{chip}<a href="{_h(url)}">{_h(paper["title"])}</a></h3>')
     out.append(f'<p class="meta">{_h(shown or "Unknown authors")}</p>')
     summary = _analysis_body(paper)
     if summary:
         out.append(f'<p class="summary">{_h(summary)}</p>')
     if paper["abstract"]:
-        out.append('<details class="abstract"><summary>Abstract</summary>'
+        out.append('<details class="abstract"><summary>Read the abstract'
+                   "</summary>"
                    f'<p>{_h(paper["abstract"])}</p></details>')
-    out.append(f'<p class="links"><a href="{_h(url.replace("/abs/", "/pdf/"))}'
-               f'">PDF</a> &middot; <a href="{_h(url)}">arXiv:'
-               f'{_h(paper["arxiv_id"])}</a> &middot; '
-               f'{paper["date"]:%Y-%m-%d}</p>')
+    # arXiv has an HTML version of most papers, but not of every one.
+    out.append(
+        f'<p class="links"><a href="{_h(url)}">Abstract</a> &middot; '
+        f'<a href="{_h(url.replace("/abs/", "/pdf/"))}">PDF</a> &middot; '
+        f'<a href="{_h(url.replace("/abs/", "/html/"))}">HTML</a> &middot; '
+        f'arXiv:{_h(paper["arxiv_id"])} &middot; {paper["date"]:%Y-%m-%d}'
+        + (f" &middot; {_h(section)}" if section else "") + "</p>")
     out.append("</article>")
     return "\n".join(out)
 
 
-def _section_html(anchor, heading, papers, collapsed, watched=False):
+def _section_html(cfg, anchor, heading, papers, collapsed, watched=False):
+    """PAPERS are papers, or (paper, section heading) pairs for the top
+    picks."""
     out = [f'<details class="section" id="{anchor}"'
            f'{"" if collapsed else " open"}>',
            f'<summary><h2>{_h(heading)}</h2>'
@@ -1643,14 +1711,21 @@ def _section_html(anchor, heading, papers, collapsed, watched=False):
     if not papers:
         out.append('<p class="empty">Nothing new here.</p>')
     for paper in papers:
+        section = None
+        if isinstance(paper, tuple):
+            paper, section = paper
         out.append(_paper_html(
-            paper, paper.get("watched_name") if watched else None))
+            paper, paper.get("watched_name") if watched else None, section,
+            cfg.top_picks_min_score))
     out.append("</details>")
     return "\n".join(out)
 
 
 def build_html(cfg, digest):
     sections = []
+    picks = top_picks(cfg, digest)
+    if picks:
+        sections.append(("Top picks", picks, False, False))
     if cfg.watched_authors:
         sections.append((cfg.watched_heading, digest["watched"], False,
                          True))
@@ -1673,7 +1748,7 @@ def build_html(cfg, digest):
         f'<a href="#s{i}">{_h(heading)}<b>{len(papers)}</b></a>'
         for i, (heading, papers, _, _) in enumerate(sections, 1)) + "</nav>")
     for i, (heading, papers, collapsed, watched) in enumerate(sections, 1):
-        out.append(_section_html(f"s{i}", heading, papers, collapsed,
+        out.append(_section_html(cfg, f"s{i}", heading, papers, collapsed,
                                  watched))
     out.append(f'<footer>Made by {APP} with {_h(cfg.model)}. '
                '<a href="index.html">All digests</a></footer>')
@@ -1715,6 +1790,10 @@ def _paper_org(paper, watched_name=None):
     text += ":PROPERTIES:\n"
     text += f":PDF: [[{url.replace('/abs/', '/pdf/')}][Link to paper PDF.]]\n"
     text += f":URL: [[{url}][Link to arXiv post.]]\n"
+    text += (f":HTML: [[{url.replace('/abs/', '/html/')}]"
+             "[Link to arXiv's HTML version.]]\n")
+    if _paper_score(paper):
+        text += f":SCORE: {_paper_score(paper)}\n"
     text += f":ARXIV_ID: {paper['arxiv_id']}\n"
     text += f":SUBMITTED: {paper['date']:%Y-%m-%d %H:%M}\n"
     text += f":AUTHORS: {', '.join(paper['authors'])}\n"
@@ -1734,6 +1813,12 @@ def build_org(cfg, digest):
     out.append(f"#+DATE: {digest['now']:%Y-%m-%d}\n\n")
     out.append(f"{digest['coverage']}\n")
     out += [f"- Warning: {warning}\n" for warning in digest["warnings"]]
+    picks = top_picks(cfg, digest)
+    if picks:
+        out.append(f"\n* Top picks ({len(picks)})\n")
+        out += [f"- {_paper_score(paper)}/10 [[{paper['url']}]"
+                f"[{paper['title'].replace('[', '(').replace(']', ')')}]]"
+                f" ({heading})\n" for paper, heading in picks]
     if cfg.watched_authors:
         out.append(f"\n* {cfg.watched_heading} "
                    f"({len(digest['watched'])})\n")
@@ -2079,6 +2164,9 @@ def run(cfg, args, state, scheduled):
             paper["analysis"] = "UNCLASSIFIED\n" + (
                 analysis or "(The analysis request failed; see the log.)")
             unclassified.append(paper)
+    # Within a section, the papers most worth reading come first.
+    for name in names:
+        buckets[name] = _by_score(buckets[name])
 
     log("")
     for category in cfg.categories:
