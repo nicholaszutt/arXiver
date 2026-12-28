@@ -87,6 +87,17 @@ version (arXiv has no HTML version of some papers, mostly older ones or
 ones submitted as a PDF only; the link then leads to a "not available"
 page).
 
+**Searching old digests.** The box at the top of the list of all digests
+(`d` in the menu) searches every paper in every digest you still have:
+type words from a title, an author's name, a summary or a section title.
+It finds papers from digests made from this version on.
+Every digest has the same search box at its top: type there and press
+"Search past and present papers" to see the results in the list of all
+digests (with the box empty, the button just opens that list). Each result
+has buttons for the paper's arXiv page and its PDF. Words may come in any
+order; `!word` leaves out papers that have it; capitals count only if you
+type one.
+
 ## Making it yours
 
 Press `c` to open `config.toml`. The notes inside explain each setting. The

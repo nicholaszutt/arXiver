@@ -80,6 +80,9 @@ SUMMARY_DIR = BASE_DIR / "summaries"
 DATA_DIR = BASE_DIR / "data"
 STATE_PATH = DATA_DIR / "state.json"
 SEEN_PATH = DATA_DIR / "seen.json"
+SEARCH_INDEX_PATH = DATA_DIR / "search_index.json"
+SEARCH_DATA_NAME = "search-data.js"  # in summaries/, read by index.html
+SEARCH_KEEP_DIGESTS = 500
 CACHE_PATH = DATA_DIR / "analysis_cache.json"
 LOG_PATH = DATA_DIR / "arxiver.log"
 LOCK_PATH = DATA_DIR / "run.lock"
@@ -1641,6 +1644,19 @@ details.section > summary h2 { display: inline; margin: 0;
   color: var(--muted); background: var(--soft); }
 .score.high { color: var(--accent); border-color: var(--accent); }
 .meta, .links { color: var(--muted); font-size: .86rem; }
+.button { display: inline-block; padding: .3rem .9rem; font: inherit;
+  font-size: .9rem; color: var(--accent); background: var(--card);
+  border: 1px solid var(--accent); border-radius: 999px; cursor: pointer;
+  white-space: nowrap; }
+.button:hover { background: var(--soft); text-decoration: none; }
+.button.small { padding: .05rem .7rem; font-size: .82rem;
+  margin: .3rem .4rem 0 0; }
+form.search-row { display: flex; gap: .6rem; align-items: center;
+  margin-top: .8rem; }
+form.search-row input.search { margin: 0; flex: 1; min-width: 0; }
+input.search { width: 100%; margin: 1rem 0 .3rem; padding: .55rem .8rem;
+  font: inherit; color: var(--fg); background: var(--card);
+  border: 1px solid var(--line); border-radius: 8px; }
 .summary { font-size: .96rem; }
 details.abstract > summary { cursor: pointer; color: var(--muted);
   font-size: .86rem; }
@@ -1653,17 +1669,31 @@ footer { margin-top: 3rem; color: var(--muted); font-size: .82rem; }
 """
 
 
+# At the top of every digest: a search box and its button.  They lead to
+# the list of all digests, which runs the search as if it had been typed
+# there (index.html?q=...); with the box empty, it just opens that page.
+# A plain form, so a digest page needs no script of its own.
+_SEARCH_FORM = (
+    '<form class="search-row" action="index.html" method="get">'
+    '<input class="search" name="q" type="search" autocomplete="off" '
+    'placeholder="Words from a title, an author, a summary or a section">'
+    '<button class="button" type="submit">Search past and present papers'
+    "</button></form>")
+
+
 def _h(text):
     return html.escape(str(text), quote=True)
 
 
-def _page(title, body):
+def _page(title, body, script=""):
     return ("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"
             "<meta charset=\"utf-8\">\n"
             "<meta name=\"viewport\" content=\"width=device-width, "
             "initial-scale=1\">\n"
             f"<title>{_h(title)}</title>\n<style>{_CSS}</style>\n</head>\n"
-            f"<body>\n<main>\n{body}\n</main>\n</body>\n</html>\n")
+            f"<body>\n<main>\n{body}\n</main>\n"
+            + (f"<script>{script}</script>\n" if script else "")
+            + "</body>\n</html>\n")
 
 
 def _paper_html(paper, watched_name=None, section=None, high_score=10):
@@ -1743,6 +1773,7 @@ def build_html(cfg, digest):
            f"<p>{total} new paper{'' if total == 1 else 's'}. "
            f"{_h(digest['coverage'])}</p>"]
     out += [f'<p class="warning">{_h(w)}</p>' for w in digest["warnings"]]
+    out.append(_SEARCH_FORM)
     out.append("</header>")
     out.append("<nav>" + "".join(
         f'<a href="#s{i}">{_h(heading)}<b>{len(papers)}</b></a>'
@@ -1751,7 +1782,7 @@ def build_html(cfg, digest):
         out.append(_section_html(cfg, f"s{i}", heading, papers, collapsed,
                                  watched))
     out.append(f'<footer>Made by {APP} with {_h(cfg.model)}. '
-               '<a href="index.html">All digests</a></footer>')
+               '<a href="index.html">All digests, and search</a></footer>')
     return _page(f"{cfg.title} - {digest['now']:%Y-%m-%d}", "\n".join(out))
 
 
@@ -1768,9 +1799,166 @@ def build_index(cfg, state):
         rows.append(f'<li><a href="{_h(item["file"])}">{_h(label)}</a>'
                     f"<span>{_h(detail)}</span></li>")
     body = (f"<header><h1>{_h(cfg.title)}</h1><p>All digests, newest "
-            "first.</p></header>\n<ul class=\"digests\">\n"
+            "first.</p></header>\n"
+            '<input class="search" id="q" type="search" autocomplete="off" '
+            'placeholder="Search every digest: words from a title, an '
+            'author, a summary or a section">\n'
+            '<p class="empty" id="note"></p>\n<div id="results"></div>\n'
+            '<ul class="digests" id="digests">\n'
             + ("\n".join(rows) or "<li>No digests yet.</li>") + "\n</ul>")
-    return _page(cfg.title, body)
+    return _page(cfg.title, body, _SEARCH_SCRIPT)
+
+
+# The search on the index page.  The list of papers is a second file, which
+# is fetched only once somebody uses the search box; a <script> element is
+# the one way a page opened straight from disk may read another file.
+# Results are built with textContent, never as HTML, so a paper's title
+# cannot inject markup.
+_SEARCH_SCRIPT = """
+(function () {
+  var box = document.getElementById('q');
+  var list = document.getElementById('digests');
+  var out = document.getElementById('results');
+  var note = document.getElementById('note');
+  var state = 'none';
+  function add(parent, tag, cls, text, href) {
+    var node = document.createElement(tag);
+    if (cls) { node.className = cls; }
+    if (text) { node.textContent = text; }
+    if (href) { node.href = href; }
+    parent.appendChild(node);
+    return node;
+  }
+  function card(paper, digest) {
+    var article = document.createElement('article');
+    article.className = 'paper';
+    var heading = add(article, 'h3');
+    if (paper[5]) { add(heading, 'span', 'score', paper[5] + '/10'); }
+    add(heading, 'a', '', paper[1], 'https://arxiv.org/abs/' + paper[0]);
+    var names = paper[2].split(', ');
+    add(article, 'p', 'meta', names.length > 12 ?
+        names.slice(0, 12).join(', ') + ' and ' + (names.length - 12) + ' more' :
+        paper[2]);
+    if (paper[3]) { add(article, 'p', 'summary', paper[3]); }
+    var links = add(article, 'p', 'links', paper[4] + ', in the digest of ');
+    add(links, 'a', '', digest.date, digest.file);
+    var buttons = add(article, 'p', 'links');
+    add(buttons, 'a', 'button small', 'arXiv page',
+        'https://arxiv.org/abs/' + paper[0]);
+    add(buttons, 'a', 'button small', 'PDF',
+        'https://arxiv.org/pdf/' + paper[0]);
+    return article;
+  }
+  // The rules of the search, the same as Emacs's helm uses:
+  // every word has to be found, in any order and anywhere in the paper;
+  // a word is a regular expression (plain text if it is not a valid one);
+  // "!word" means the paper must not have it; and capitals count only
+  // when the search has a capital letter in it.
+  function tests(query) {
+    var flags = query === query.toLowerCase() ? 'i' : '';
+    return query.split(/\\s+/).filter(Boolean).map(function (word) {
+      var without = word.length > 1 && word.charAt(0) === '!';
+      if (without) { word = word.slice(1); }
+      var pattern;
+      try { pattern = new RegExp(word, flags); }
+      catch (error) {
+        pattern = new RegExp(word.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'), flags);
+      }
+      return function (text) { return pattern.test(text) !== without; };
+    });
+  }
+  function show() {
+    var words = tests(box.value);
+    out.textContent = '';
+    if (!words.length) { list.hidden = false; note.textContent = ''; return; }
+    list.hidden = true;
+    var digests = window.arxiverDigests || [];
+    var found = 0, shown = 0;
+    for (var i = digests.length - 1; i >= 0; i--) {
+      var papers = digests[i].papers;
+      for (var j = 0; j < papers.length; j++) {
+        // In this order (it matters to a pattern such as "ion.*gate"):
+        // file name, arXiv id, title, authors, section, date, summary.
+        var paper = papers[j];
+        var text = [digests[i].file.replace(/[.][a-z]+$/, ''), paper[0],
+                    paper[1], paper[2], paper[4], digests[i].date,
+                    paper[3]].join('\\t');
+        if (words.every(function (test) { return test(text); })) {
+          found++;
+          if (shown < 200) { shown++; out.appendChild(card(papers[j], digests[i])); }
+        }
+      }
+    }
+    note.textContent = !found ? 'No paper matches.' :
+      found + (found === 1 ? ' paper' : ' papers') + ' found' +
+      (found > shown ? '; the newest ' + shown + ' are shown.' : '.');
+  }
+  function load() {
+    if (state === 'ready') { show(); return; }
+    if (state === 'loading') { return; }
+    state = 'loading';
+    var script = document.createElement('script');
+    script.src = '%s';
+    script.onload = function () { state = 'ready'; show(); };
+    script.onerror = function () {
+      state = 'none';
+      note.textContent = 'The search list is missing; the next digest writes it.';
+    };
+    document.head.appendChild(script);
+  }
+  box.addEventListener('input', load);
+  box.addEventListener('focus', load);
+  // The search box of a digest leads here with ?q=its words: run that
+  // search as if it had been typed here.  With no words, start in the box.
+  var asked = new URLSearchParams(location.search).get('q');
+  if (asked !== null) {
+    box.value = asked;
+    box.focus();
+    if (asked.trim()) { load(); }
+  }
+})();
+""" % SEARCH_DATA_NAME
+
+
+def _search_rows(cfg, digest):
+    """One short row per paper of DIGEST:
+    [arXiv id, title, authors, summary, section heading, score or 0]."""
+    sections = [(category["heading"], digest["buckets"][category["name"]])
+                for category in cfg.categories]
+    sections.append(("Unclassified", digest["unclassified"]))
+    sections.append((cfg.watched_heading, digest["watched"]))
+    rows, listed = [], set()
+    for heading, papers in sections:
+        for paper in papers:
+            if paper["arxiv_id"] in listed:
+                continue
+            listed.add(paper["arxiv_id"])
+            # Every author, so that a search finds each of them; the page
+            # shows the first twelve.
+            rows.append([paper["arxiv_id"], paper["title"],
+                         ", ".join(paper["authors"]),
+                         _analysis_body(paper), heading,
+                         _paper_score(paper) or 0])
+    return rows
+
+
+def update_search(cfg, digest, file_name):
+    """Add DIGEST to the list of papers that the index page searches."""
+    entries = _load_json(SEARCH_INDEX_PATH, [])
+    if not isinstance(entries, list):
+        entries = []
+    entries = [entry for entry in entries
+               if isinstance(entry, dict) and entry.get("file") != file_name
+               and (SUMMARY_DIR / str(entry.get("file", ""))).exists()]
+    entries.append({"file": file_name, "date": f"{digest['now']:%Y-%m-%d}",
+                    "papers": _search_rows(cfg, digest)})
+    entries = entries[-SEARCH_KEEP_DIGESTS:]
+    _atomic_json_write(SEARCH_INDEX_PATH, entries)
+    # ensure_ascii, so the file reads the same under any encoding.
+    _atomic_write(SUMMARY_DIR / SEARCH_DATA_NAME,
+                  "window.arxiverDigests = "
+                  + json.dumps(entries, separators=(",", ":")) + ";\n",
+                  mode=0o644)
 
 
 # --------------------------------------------------------------------------
@@ -1870,7 +2058,8 @@ def write_digest(cfg, state, digest):
         "total": digest["total"],
         "watched": len(digest["watched"]),
     })
-    state["digests"] = digests[-500:]
+    state["digests"] = digests[-SEARCH_KEEP_DIGESTS:]
+    update_search(cfg, digest, written[0].name)
     _atomic_write(SUMMARY_DIR / "index.html", build_index(cfg, state),
                   mode=0o644)
     return written

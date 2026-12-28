@@ -760,6 +760,59 @@ class Output(unittest.TestCase):
         with self.assertRaises(arxiver.ConfigError):
             arxiver.Config(raw)
 
+    def test_search_list(self):
+        import json
+        import tempfile
+        cfg = shipped_config()
+        digest = self.scored(cfg)
+        digest["buckets"]["UNRELATED"][0]["title"] = "</script> & <b>"
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            with mock.patch.multiple(
+                    arxiver, SUMMARY_DIR=folder,
+                    SEARCH_INDEX_PATH=folder / "search_index.json"):
+                (folder / "one.html").write_text("x", encoding="utf-8")
+                (folder / "two.html").write_text("x", encoding="utf-8")
+                arxiver.update_search(cfg, digest, "one.html")
+                arxiver.update_search(cfg, digest, "two.html")
+                arxiver.update_search(cfg, digest, "two.html")  # no repeat
+                (folder / "one.html").unlink()  # a digest somebody deleted
+                arxiver.update_search(cfg, digest, "two.html")
+                text = (folder / "search-data.js").read_text(
+                    encoding="utf-8")
+        prefix = "window.arxiverDigests = "
+        self.assertTrue(text.startswith(prefix))
+        entries = json.loads(text[len(prefix):].rstrip().rstrip(";"))
+        self.assertEqual([entry["file"] for entry in entries], ["two.html"])
+        self.assertEqual(entries[0]["date"], "2026-12-26")
+        rows = entries[0]["papers"]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0], [
+            "2612.00002v1", "Paper 2", "Ada Lovelace",
+            "This paper discusses thing 2.", "Trapped-ion papers", 9])
+        index = arxiver.build_index(cfg, {"digests": []})
+        self.assertIn('id="q"', index)
+        self.assertIn("script.src = 'search-data.js'", index)
+        self.assertIn("split(/\\s+/)", index)
+        # Nothing in the page's script can end the script element early.
+        script = index.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertNotIn("</", script)
+        self.assertNotIn("innerHTML", script)
+        page = arxiver.build_html(cfg, digest)
+        self.assertIn('<form class="search-row" action="index.html" '
+                      'method="get"><input class="search" name="q"', page)
+        self.assertIn(">Search past and present papers</button>", page)
+        self.assertIn("get('q')", index)
+        self.assertIn("'https://arxiv.org/pdf/' + paper[0]", index)
+
+    def test_search_keeps_every_author(self):
+        cfg = shipped_config()
+        digest = self.scored(cfg)
+        many = [f"Author {n}" for n in range(1, 15)]
+        digest["buckets"]["UNRELATED"][0]["authors"] = many
+        rows = arxiver._search_rows(cfg, digest)
+        self.assertEqual(rows[3][2], ", ".join(many))
+
     def test_org(self):
         cfg = shipped_config()
         text = arxiver.build_org(cfg, self.digest(cfg))
