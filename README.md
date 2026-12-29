@@ -40,7 +40,8 @@ You need three things:
    "Windows protected your PC" box, choose *More info*, then *Run anyway*.
 3. Answer the questions: first which AI model to use (type `1`, `2` or
    `3`; if you chose a key, paste it and press Enter), then whose papers to
-   watch for, which topics to sort by, and which arXiv categories to read.
+   watch for, which topics to sort by, which arXiv categories to read, and
+   whether arXiver should also fetch by itself (and how often).
    Pressing Enter at any of these keeps what is shown.
 
 ### Mac
@@ -52,7 +53,8 @@ You need three things:
    *Open*, then *Open* again.
 3. Answer the questions: first which AI model to use (type `1`, `2` or
    `3`; if you chose a key, paste it and press Return), then whose papers to
-   watch for, which topics to sort by, and which arXiv categories to read.
+   watch for, which topics to sort by, which arXiv categories to read, and
+   whether arXiver should also fetch by itself (and how often).
    Pressing Return at any of these keeps what is shown.
 
 ### Linux
@@ -61,7 +63,8 @@ You need three things:
 2. Run `./arXiver.sh` in this folder.
 3. Answer the questions: first which AI model to use (type `1`, `2` or
    `3`; if you chose a key, paste it and press Enter), then whose papers to
-   watch for, which topics to sort by, and which arXiv categories to read.
+   watch for, which topics to sort by, which arXiv categories to read, and
+   whether arXiver should also fetch by itself (and how often).
    Pressing Enter at any of these keeps what is shown.
 
 The first start takes a minute while uv downloads what it needs. A key is
@@ -78,7 +81,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | `k` | Enter or change the API key (or check the Claude Code sign-in) |
 | `p` | Choose again between Claude sign-in, Claude API key and OpenAI API key |
 | `t` | Change the authors to watch, the topics and the arXiv categories |
-| `s` | Turn the automatic daily fetch on or off |
+| `s` | Automatic fetch: turn it on or off, or change how often |
 | `c` | Open the settings file |
 | `d` | Open the list of all digests |
 | `q` | Quit |
@@ -90,9 +93,13 @@ long break it goes back at most 30 days. The very first run reports the last
 through Claude Code); to start smaller, lower `first_run_days` in
 `config.toml` before that run. Papers are never repeated between digests.
 
-**Fetching automatically.** Press `s` and arXiver fetches by itself once per
-weekday, shortly after the hour set in the settings (06:00 UTC unless you
-change it), or as soon as your computer is next on. Turning it on needs no
+**Fetching automatically.** Press `s` and choose how often arXiver should
+build a digest by itself: every weekday, once a week, every two weeks or
+once a month. (The first start asks this too.) It fetches shortly after the
+hour set in the settings (06:00 UTC unless you change it) on the day a
+digest is due, or as soon as your computer is next on. A digest holds
+everything since the one before, so a monthly one is long: about 2500
+papers in quant-ph. Turning it on needs no
 administrator rights. If you later move or rename the folder, press `s`
 twice to turn it off and on again. On a Mac, keep the folder outside
 Documents, Desktop and Downloads if you use this, because macOS restricts
@@ -220,7 +227,7 @@ the difference between a provider's largest and smallest model is large.
   `claude auth login`, or install Claude Code. If it is installed but not
   found, put its full path in `[claude_code] command` in `config.toml`.
 - **Nothing happens on a schedule**: start arXiver and check that the menu
-  says *Automatic daily fetch: on*.
+  says *Automatic fetch: on*.
 - **Anything else**: `data/arxiver.log` records every run. Send that file
   along when you ask for help; it never contains your API key.
 

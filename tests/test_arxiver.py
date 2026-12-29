@@ -188,6 +188,39 @@ class Schedule(unittest.TestCase):
         self.assertFalse(arxiver.is_due(
             {"last_success": "2026-12-28T06:30:00+00:00"}, cfg, now))
 
+    def test_is_due_less_often(self):
+        def due(every, last, now):
+            raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+            raw["schedule"]["every"] = every
+            return arxiver.is_due({"last_success": last + "+00:00"},
+                                  arxiver.Config(raw), now)
+        monday = "2026-12-21T06:15:00"
+        # Weekly: not on the days between, and again the Monday after,
+        # at the slot, although that is a little under 7 times 24 hours.
+        self.assertFalse(due("week", monday, utc(2026, 12, 25, 9)))
+        self.assertFalse(due("week", monday, utc(2026, 12, 28, 5)))
+        self.assertTrue(due("week", monday, utc(2026, 12, 28, 6)))
+        self.assertFalse(due("2 weeks", monday, utc(2026, 12, 28, 9)))
+        self.assertTrue(due("2 weeks", monday, utc(2027, 1, 4, 9)))
+        self.assertFalse(due("month", monday, utc(2027, 1, 19, 9)))
+        self.assertTrue(due("month", monday, utc(2027, 1, 20, 9)))
+        # A machine that was off runs at its next chance.
+        self.assertTrue(due("week", monday, utc(2027, 1, 6, 9)))
+
+    def test_looking_back_fits_the_schedule(self):
+        def catchup(every, **fetch):
+            raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+            raw["schedule"]["every"] = every
+            raw["fetch"].update(fetch)
+            return arxiver.Config(raw).catchup_days
+        self.assertEqual(catchup("day"), 30)
+        self.assertEqual(catchup("2 weeks"), 30)
+        self.assertEqual(catchup("month"), 40)  # 30 days and 10 of overlap
+        self.assertEqual(catchup("month", max_catchup_days=60), 60)
+        self.assertEqual(catchup("week", max_catchup_days=5), 17)
+        with self.assertRaises(arxiver.ConfigError):
+            catchup("fortnight")
+
     def test_announcement_between(self):
         # Friday 14:00 to Sunday: nothing is announced at the weekend.
         self.assertFalse(arxiver.announcement_between(
@@ -691,7 +724,16 @@ class ProviderChoice(unittest.TestCase):
         self.config.write_text(shipped.read_text(encoding="utf-8"),
                                encoding="utf-8")
         self.setups = []
+        self.schedule = []  # what was done to the system's scheduler
+
+        def turn(on):
+            self.schedule.append(on)
+            return True, "Automatic fetch " + ("on." if on else "off.")
         for name, value in (
+                ("schedule_status", lambda: bool(self.schedule)
+                 and self.schedule[-1]),
+                ("schedule_on", lambda: turn(True)),
+                ("schedule_off", lambda: turn(False)),
                 ("CONFIG_PATH", self.config),
                 ("STATE_PATH", self.folder / "state.json"),
                 ("get_api_key", lambda cfg: None),
@@ -822,10 +864,31 @@ class ProviderChoice(unittest.TestCase):
     def test_first_setup(self):
         arxiver._atomic_json_write(arxiver.STATE_PATH,
                                    {"provider_chosen": True})
-        self.assertIsNone(self.answer(arxiver.first_setup, "", ""))
+        self.assertIsNone(self.answer(arxiver.first_setup, "", "", ""))
         self.assertNotIn("setup_done", arxiver._load_state())
-        self.assertIsNotNone(self.answer(arxiver.first_setup, "", "", ""))
+        before = self.config.read_text(encoding="utf-8")
+        self.assertIsNotNone(self.answer(arxiver.first_setup,
+                                         "", "", "", ""))
         self.assertTrue(arxiver._load_state()["setup_done"])
+        # Enter at every question: nothing written, nothing scheduled.
+        self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.schedule, [])
+
+    def test_how_often(self):
+        cfg = self.answer(arxiver.ask_schedule, "7", "3")
+        self.assertEqual((cfg.schedule_every, cfg.schedule_days),
+                         ("2 weeks", 14))
+        self.assertEqual(self.schedule, [True])
+        self.assertIn('\nevery = "2 weeks"\n',
+                      self.config.read_text(encoding="utf-8"))
+        # n turns it off again and leaves the setting.
+        cfg = self.answer(arxiver.ask_schedule, "N")
+        self.assertEqual(self.schedule, [True, False])
+        self.assertEqual(cfg.schedule_every, "2 weeks")
+        # Off already: n does nothing.
+        self.answer(arxiver.ask_schedule, "n")
+        self.assertEqual(self.schedule, [True, False])
+        self.assertIsNone(self.answer(arxiver.ask_schedule))
 
     def test_lists_in_the_settings_text(self):
         text = ('[a]\nnames = [\n  "x]", # [note]\n  \'y\',\n]\nk = 1\n'
