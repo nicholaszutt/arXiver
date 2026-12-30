@@ -164,31 +164,40 @@ SCHEDULE_CHOICES = (
 )
 # The colours a digest page may have: ([digest] theme, what the menu says
 # about it, whether it is a light or a dark page, its colours).  Every
-# theme gives the same seven colours in the same order:
-#   bg      the page                 line    borders
-#   card    the box around a paper   accent  links, badges, buttons
-#   fg      the text                 soft    a quiet fill: warnings, score
-#   muted   the small print                  chips, a button under the mouse
+# theme gives the same eight colours in the same order:
+#   bg      the page                 accent  links, buttons
+#   card    the box around a paper   soft    a quiet fill: warnings, score
+#   fg      the text                         chips, a button under the mouse
+#   muted   the small print          mark    what stands out: a high score,
+#   line    borders                          the counts, a watched author
+# In most themes the mark is the accent once more.
 # Nord, Dracula, Gruvbox and Solarized are the published palettes of those
 # names; where a published colour was too faint to read as small print or
 # as a link, a darker or lighter one of the same hue stands in for it.
+# "nico" is the author's own: Gruvbox's cream text and warm small print on
+# the colours of his Emacs (spacemacs-dark's two backgrounds, its
+# line-number grey for borders, its tooltip fill), the orange of his
+# cursor's trail, and spacemacs-dark's blue, a little lighter, as the mark.
 # The tests hold every theme to the usual contrast for text.
-THEME_COLOURS = ("bg", "card", "fg", "muted", "line", "accent", "soft")
+THEME_COLOURS = ("bg", "card", "fg", "muted", "line", "accent", "soft",
+                 "mark")
 THEMES = (
     ("light", "always light", "light",
-     "faf9f6 ffffff 1d1c1a 68645d e4e0d8 a51d1d f3efe7"),
+     "faf9f6 ffffff 1d1c1a 68645d e4e0d8 a51d1d f3efe7 a51d1d"),
     ("dark", "always dark", "dark",
-     "171614 1f1e1b ece8e1 a09a90 34322d f08c7d 26241f"),
+     "171614 1f1e1b ece8e1 a09a90 34322d f08c7d 26241f f08c7d"),
     ("pink", "dark, with pink", "dark",
-     "1d141a 271b23 f7e8ef bfa5b3 44303c ff85b8 33222d"),
+     "1d141a 271b23 f7e8ef bfa5b3 44303c ff85b8 33222d ff85b8"),
     ("nord", "dark blue-grey (Nord)", "dark",
-     "2e3440 3b4252 eceff4 b8c0cf 4c566a 88c0d0 3f4657"),
+     "2e3440 3b4252 eceff4 b8c0cf 4c566a 88c0d0 3f4657 88c0d0"),
     ("dracula", "dark, with purple (Dracula)", "dark",
-     "21222c 282a36 f8f8f2 a9afcb 44475a bd93f9 343746"),
+     "21222c 282a36 f8f8f2 a9afcb 44475a bd93f9 343746 bd93f9"),
     ("gruvbox", "dark and warm, with orange (Gruvbox)", "dark",
-     "1d2021 282828 ebdbb2 a89984 3c3836 fe8019 32302f"),
+     "1d2021 282828 ebdbb2 a89984 3c3836 fe8019 32302f fe8019"),
     ("solarized", "light, cream (Solarized)", "light",
-     "fdf6e3 fffbf0 073642 526970 e0d9c3 1b6497 eee8d5"),
+     "fdf6e3 fffbf0 073642 526970 e0d9c3 1b6497 eee8d5 1b6497"),
+    ("nico", "Nico's: dark, orange with light blue", "dark",
+     "212026 292b2e ebdbb2 a89984 44505c fc831b 34323e 69a7dd"),
 )
 # "auto" is light or dark, whichever the reader's computer is set to.
 THEME_CHOICES = (("auto", "light or dark, following your computer"),) \
@@ -1776,7 +1785,7 @@ def apply_theme(cfg, state=None, index=True):
     anyway."""
     path = SUMMARY_DIR / THEME_FILE_NAME
     text = (f"/* Written by {APP} from [digest] theme in config.toml. */\n"
-            + theme_css(cfg.theme) + "\n")
+            + theme_css(cfg.theme) + "\n" + _MARK_CSS)
     try:
         if not SUMMARY_DIR.is_dir():
             return  # no digests yet
@@ -1801,6 +1810,14 @@ def apply_theme(cfg, state=None, index=True):
             f"{error}")
 
 
+# The rules for the eighth colour, the mark.  They are in the colours' file
+# as well as in every page, so that a digest from before there was a mark
+# shows it too.
+_MARK_CSS = """nav a b { color: var(--mark); }
+.badge { background: var(--mark); }
+.score.high { color: var(--mark); border-color: var(--mark); }
+"""
+
 _CSS = """
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg);
@@ -1817,7 +1834,7 @@ nav { display: flex; flex-wrap: wrap; gap: .45rem; margin: 1.3rem 0 .5rem; }
 nav a { border: 1px solid var(--line); border-radius: 999px;
   padding: .2rem .75rem; font-size: .88rem; color: var(--fg);
   background: var(--card); }
-nav a b { color: var(--accent); margin-left: .3rem; }
+nav a b { margin-left: .3rem; }
 details.section { margin-top: 1.6rem; }
 details.section > summary { cursor: pointer; padding: .35rem 0;
   border-bottom: 2px solid var(--line); }
@@ -1831,12 +1848,11 @@ details.section > summary h2 { display: inline; margin: 0;
 .paper h3 { margin: 0 0 .25rem; font-size: 1.02rem; line-height: 1.35; }
 .paper h3 a { color: var(--fg); }
 .paper p { margin: .3rem 0; }
-.badge { display: inline-block; background: var(--accent); color: var(--bg);
-  border-radius: 4px; padding: 0 .45rem; font-size: .8rem; font-weight: 600; }
+.badge { display: inline-block; color: var(--bg); border-radius: 4px;
+  padding: 0 .45rem; font-size: .8rem; font-weight: 600; }
 .score { float: right; margin-left: .6rem; border: 1px solid var(--line);
   border-radius: 4px; padding: 0 .4rem; font-size: .8rem; font-weight: 600;
   color: var(--muted); background: var(--soft); }
-.score.high { color: var(--accent); border-color: var(--accent); }
 .meta, .links { color: var(--muted); font-size: .86rem; }
 .button { display: inline-block; padding: .3rem .9rem; font: inherit;
   font-size: .9rem; color: var(--accent); background: var(--card);
@@ -1860,7 +1876,7 @@ ul.digests { list-style: none; padding: 0; }
 ul.digests li { padding: .55rem 0; border-bottom: 1px solid var(--line); }
 ul.digests span { color: var(--muted); font-size: .9rem; margin-left: .6rem; }
 footer { margin-top: 3rem; color: var(--muted); font-size: .82rem; }
-"""
+""" + _MARK_CSS
 
 
 # At the top of every digest: a search box and its button.  They lead to

@@ -120,8 +120,9 @@ page).
 
 **Colours.** Press `a` to choose how the digests look: `auto` (light or
 dark, whichever your computer is set to), `light`, `dark`, `pink` (dark,
-with pink), or one of four well-known colour schemes: `nord`, `dracula`,
-`gruvbox` (all three dark) and `solarized` (light). The choice shows at
+with pink), one of four well-known colour schemes: `nord`, `dracula`,
+`gruvbox` (all three dark) and `solarized` (light), or `nico`, the
+author's own (dark, orange with light blue). The choice shows at
 once in the list of digests and in the digests you already have; reload a
 page that is open in your browser. A digest you send to somebody as a
 single file has the colours it was made with.

@@ -912,7 +912,7 @@ class ProviderChoice(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         # No digests yet: the answer is saved, and no folder is made.
-        cfg = self.answer(arxiver.ask_theme, "9", "4")
+        cfg = self.answer(arxiver.ask_theme, "0", "10", "4")
         self.assertEqual(cfg.theme, "pink")
         self.assertEqual(self.config.read_text(encoding="utf-8")
                          .count('\ntheme = "pink"\n'), 1)
@@ -998,11 +998,13 @@ class Output(unittest.TestCase):
         self.assertIn(
             ":root { color-scheme: light dark; --bg: #faf9f6; "
             "--card: #ffffff; --fg: #1d1c1a; --muted: #68645d; "
-            "--line: #e4e0d8; --accent: #a51d1d; --soft: #f3efe7; }\n"
+            "--line: #e4e0d8; --accent: #a51d1d; --soft: #f3efe7; "
+            "--mark: #a51d1d; }\n"
             "@media (prefers-color-scheme: dark) {\n"
             "  :root { color-scheme: light dark; --bg: #171614; "
             "--card: #1f1e1b; --fg: #ece8e1; --muted: #a09a90; "
-            "--line: #34322d; --accent: #f08c7d; --soft: #26241f; } }",
+            "--line: #34322d; --accent: #f08c7d; --soft: #26241f; "
+            "--mark: #f08c7d; } }",
             page)
         # "dark" is the dark half of it, and "light" the light half.
         for name in ("light", "dark"):
@@ -1012,13 +1014,20 @@ class Output(unittest.TestCase):
         # The file with the chosen colours comes after the page's own.
         self.assertIn('<link rel="stylesheet" href="theme.css">', page)
         self.assertLess(page.index("</style>"), page.index("<link "))
-        # The page uses the seven colours of a theme and no others.
+        # The page uses the eight colours of a theme and no others.
         self.assertEqual(set(re.findall(r"var\(--([a-z]+)\)", arxiver._CSS)),
                          set(arxiver.THEME_COLOURS))
         self.assertNotIn(":root", arxiver._CSS)
         self.assertEqual([name for name, _ in arxiver.THEME_CHOICES],
                          ["auto", "light", "dark", "pink", "nord", "dracula",
-                          "gruvbox", "solarized"])
+                          "gruvbox", "solarized", "nico"])
+        # Only "nico" marks in a colour of its own; elsewhere the mark is
+        # the accent, as it was before there was a mark.
+        for name, _, _, colours in arxiver.THEMES:
+            colour = dict(zip(arxiver.THEME_COLOURS, colours.split(),
+                              strict=True))
+            self.assertEqual(colour["mark"] == colour["accent"],
+                             name != "nico")
         for name, _ in arxiver.THEME_CHOICES[1:]:
             cfg = self.themed(name)
             css = arxiver.theme_css(name)
@@ -1052,10 +1061,13 @@ class Output(unittest.TestCase):
                 for back in ("bg", "card", "soft"):
                     self.assertGreaterEqual(
                         contrast(colour["fg"], colour[back]), 7)
-                    for text in ("muted", "accent"):
+                    for text in ("muted", "accent", "mark"):
                         self.assertGreaterEqual(
                             contrast(colour[text], colour[back]), 4.5,
                             f"{text} on {back}")
+                # A watched author's badge: the page's colour on the mark.
+                self.assertGreaterEqual(
+                    contrast(colour["bg"], colour["mark"]), 4.5)
                 self.assertEqual(
                     luminance(colour["bg"]) < luminance(colour["fg"]),
                     scheme == "dark")
@@ -1098,6 +1110,8 @@ class Output(unittest.TestCase):
         # Another theme reaches it too, and the list of digests.
         arxiver.apply_theme(self.themed("pink"))
         self.assertIn(arxiver.theme_css("pink"), read(css))
+        # The file also has the rules for the mark, for older digests.
+        self.assertIn(".score.high { color: var(--mark);", read(css))
         self.assertEqual(read(old), page)
         self.assertEqual(read(new), page)
         self.assertEqual(read(folder / "notes.org"), "* Notes")

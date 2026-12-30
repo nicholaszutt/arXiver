@@ -44,6 +44,7 @@ format = "html"
 #   "dracula"    dark, with purple
 #   "gruvbox"    dark and warm, with orange
 #   "solarized"  light, cream
+#   "nico"       dark, orange with light blue (the author's own)
 # A change shows in the digests you already have as well.
 theme = "auto"
 # Open the digest in your browser when a run finishes?
