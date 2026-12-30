@@ -82,6 +82,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | `p` | Choose again between Claude sign-in, Claude API key and OpenAI API key |
 | `t` | Change the authors to watch, the topics and the arXiv categories |
 | `s` | Automatic fetch: turn it on or off, or change how often |
+| `a` | Appearance: choose the colours of the digests |
 | `c` | Open the settings file |
 | `d` | Open the list of all digests |
 | `q` | Quit |
@@ -117,6 +118,14 @@ version (arXiv has no HTML version of some papers, mostly older ones or
 ones submitted as a PDF only; the link then leads to a "not available"
 page).
 
+**Colours.** Press `a` to choose how the digests look: `auto` (light or
+dark, whichever your computer is set to), `light`, `dark`, `pink` (dark,
+with pink), or one of four well-known colour schemes: `nord`, `dracula`,
+`gruvbox` (all three dark) and `solarized` (light). The choice shows at
+once in the list of digests and in the digests you already have; reload a
+page that is open in your browser. A digest you send to somebody as a
+single file has the colours it was made with.
+
 **Searching old digests.** The box at the top of the list of all digests
 (`d` in the menu) searches every paper in every digest you still have:
 type words from a title, an author's name, a summary or a section title.
@@ -142,6 +151,8 @@ ones you are most likely to change:
 - **`[arxiv] categories`**: which parts of arXiv to read. List one or
   several, for example `["quant-ph", "physics.atom-ph"]`.
 - **`[digest] title`**: the title at the top of each digest.
+- **`[digest] theme`**: the colours of the digests (`a` in the menu sets
+  this too).
 - **`[digest] top_picks`** and **`top_picks_min_score`**: how many papers
   the Top picks section may hold (0 leaves it out), and the score a paper
   needs to get in.

@@ -82,6 +82,7 @@ STATE_PATH = DATA_DIR / "state.json"
 SEEN_PATH = DATA_DIR / "seen.json"
 SEARCH_INDEX_PATH = DATA_DIR / "search_index.json"
 SEARCH_DATA_NAME = "search-data.js"  # in summaries/, read by index.html
+THEME_FILE_NAME = "theme.css"  # in summaries/, linked from every page
 SEARCH_KEEP_DIGESTS = 500
 CACHE_PATH = DATA_DIR / "analysis_cache.json"
 LOG_PATH = DATA_DIR / "arxiver.log"
@@ -161,6 +162,37 @@ SCHEDULE_CHOICES = (
     ("2 weeks", "every two weeks", 14),
     ("month", "once a month", 30),
 )
+# The colours a digest page may have: ([digest] theme, what the menu says
+# about it, whether it is a light or a dark page, its colours).  Every
+# theme gives the same seven colours in the same order:
+#   bg      the page                 line    borders
+#   card    the box around a paper   accent  links, badges, buttons
+#   fg      the text                 soft    a quiet fill: warnings, score
+#   muted   the small print                  chips, a button under the mouse
+# Nord, Dracula, Gruvbox and Solarized are the published palettes of those
+# names; where a published colour was too faint to read as small print or
+# as a link, a darker or lighter one of the same hue stands in for it.
+# The tests hold every theme to the usual contrast for text.
+THEME_COLOURS = ("bg", "card", "fg", "muted", "line", "accent", "soft")
+THEMES = (
+    ("light", "always light", "light",
+     "faf9f6 ffffff 1d1c1a 68645d e4e0d8 a51d1d f3efe7"),
+    ("dark", "always dark", "dark",
+     "171614 1f1e1b ece8e1 a09a90 34322d f08c7d 26241f"),
+    ("pink", "dark, with pink", "dark",
+     "1d141a 271b23 f7e8ef bfa5b3 44303c ff85b8 33222d"),
+    ("nord", "dark blue-grey (Nord)", "dark",
+     "2e3440 3b4252 eceff4 b8c0cf 4c566a 88c0d0 3f4657"),
+    ("dracula", "dark, with purple (Dracula)", "dark",
+     "21222c 282a36 f8f8f2 a9afcb 44475a bd93f9 343746"),
+    ("gruvbox", "dark and warm, with orange (Gruvbox)", "dark",
+     "1d2021 282828 ebdbb2 a89984 3c3836 fe8019 32302f"),
+    ("solarized", "light, cream (Solarized)", "light",
+     "fdf6e3 fffbf0 073642 526970 e0d9c3 1b6497 eee8d5"),
+)
+# "auto" is light or dark, whichever the reader's computer is set to.
+THEME_CHOICES = (("auto", "light or dark, following your computer"),) \
+    + tuple((name, label) for name, label, _, _ in THEMES)
 ARXIV_RETRYABLE_HTTP = (408, 429, 500, 502, 503, 504)
 
 AI_TIMEOUT_SECONDS = 90
@@ -210,7 +242,7 @@ class _AIHTTPError(Exception):
 _DEFAULTS = {
     "you": {"name": "", "contact_email": ""},
     "arxiv": {"categories": ["quant-ph"]},
-    "digest": {"title": "arXiv digest", "format": "html",
+    "digest": {"title": "arXiv digest", "format": "html", "theme": "auto",
                "open_in_browser": "manual", "top_picks": 5,
                "top_picks_min_score": 7},
     "ai": {"provider": "claude_code", "parallel_requests": 4},
@@ -283,6 +315,12 @@ class Config:
         if self.format not in ("html", "org", "both"):
             raise ConfigError('[digest] format should be "html", "org" or '
                               f'"both", but it is {self.format!r}')
+        self.theme = value("digest", "theme").strip().lower()
+        if self.theme not in dict(THEME_CHOICES):
+            raise ConfigError(
+                "[digest] theme should be one of "
+                + ", ".join(f'"{name}"' for name, _ in THEME_CHOICES)
+                + f", but it is {self.theme!r}")
         opening = value("digest", "open_in_browser")
         if isinstance(opening, bool):
             opening = "manual" if opening else "never"
@@ -1690,13 +1728,80 @@ def top_picks(cfg, digest):
 # Output: HTML
 # --------------------------------------------------------------------------
 
+def _theme_rule(name, scheme=None):
+    """The CSS rule that gives a page the colours of the theme NAME."""
+    _, _, own_scheme, colours = next(t for t in THEMES if t[0] == name)
+    return (f":root {{ color-scheme: {scheme or own_scheme};"
+            + "".join(f" --{key}: #{colour};" for key, colour
+                      in zip(THEME_COLOURS, colours.split())) + " }")
+
+
+def theme_css(theme):
+    """The colours of a page, as CSS, for one of the THEME_CHOICES.  Each
+    rule sets every colour, so that a later one replaces an earlier one
+    in full."""
+    if theme != "auto":
+        return _theme_rule(theme)
+    return (_theme_rule("light", "light dark")
+            + "\n@media (prefers-color-scheme: dark) {\n  "
+            + _theme_rule("dark", "light dark") + " }")
+
+
+_THEME_LINK = f'<link rel="stylesheet" href="{THEME_FILE_NAME}">\n'
+
+
+def _link_theme(path):
+    """Add the link to the colours' file to a digest page from before
+    there were themes, so that it follows the theme like the others."""
+    text = path.read_text(encoding="utf-8")
+    head_end = "</style>\n</head>\n"
+    if _THEME_LINK in text or text.count(head_end) != 1:
+        return
+    _atomic_write(path, text.replace(
+        head_end, "</style>\n" + _THEME_LINK + "</head>\n"), mode=0o644)
+
+
+def apply_theme(cfg, state=None, index=True):
+    """Give the pages in the digests' folder the colours of [digest]
+    theme.  The colours are kept in one file there, which every page
+    links to, so a change of theme shows in the digests that are there
+    already.  A page opened without that file (one sent to somebody
+    else, say) keeps the colours it was made with, so a failure here is
+    not worth stopping for.
+
+    Does nothing if the colours on file are the ones wanted.  Otherwise
+    it also writes the list of digests again, unless INDEX is false, and
+    adds the link to digests from before there were themes; those are
+    left alone as long as the theme is "auto", which is how they look
+    anyway."""
+    path = SUMMARY_DIR / THEME_FILE_NAME
+    text = (f"/* Written by {APP} from [digest] theme in config.toml. */\n"
+            + theme_css(cfg.theme) + "\n")
+    try:
+        if not SUMMARY_DIR.is_dir():
+            return  # no digests yet
+        # Unchanged: leave the files alone, for folders that are synced.
+        if path.is_file() and path.read_text(encoding="utf-8") == text:
+            return
+        _atomic_write(path, text, mode=0o644)
+        if state is None:
+            state = _load_state()
+        if cfg.theme != "auto":
+            for item in state.get("digests", []):
+                if not isinstance(item, dict):
+                    continue
+                page = SUMMARY_DIR / Path(str(item.get("file", ""))).name
+                if page.suffix == ".html" and page.is_file():
+                    _link_theme(page)
+        if index and (SUMMARY_DIR / "index.html").is_file():
+            _atomic_write(SUMMARY_DIR / "index.html",
+                          build_index(cfg, state), mode=0o644)
+    except (OSError, UnicodeError) as error:
+        log(f"Could not save the digests' colours in {SUMMARY_DIR}: "
+            f"{error}")
+
+
 _CSS = """
-:root { color-scheme: light dark; --bg: #faf9f6; --card: #ffffff;
-  --fg: #1d1c1a; --muted: #68645d; --line: #e4e0d8; --accent: #a51d1d;
-  --soft: #f3efe7; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #171614; --card: #1f1e1b; --fg: #ece8e1; --muted: #a09a90;
-    --line: #34322d; --accent: #f08c7d; --soft: #26241f; } }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg);
   font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
@@ -1774,12 +1879,16 @@ def _h(text):
     return html.escape(str(text), quote=True)
 
 
-def _page(title, body, script=""):
+def _page(title, body, theme, script=""):
+    # The colours are in the page itself, and once more in the file that
+    # apply_theme keeps; that one comes later, so it wins where it exists.
     return ("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"
             "<meta charset=\"utf-8\">\n"
             "<meta name=\"viewport\" content=\"width=device-width, "
             "initial-scale=1\">\n"
-            f"<title>{_h(title)}</title>\n<style>{_CSS}</style>\n</head>\n"
+            f"<title>{_h(title)}</title>\n"
+            f"<style>\n{theme_css(theme)}{_CSS}</style>\n"
+            f"{_THEME_LINK}</head>\n"
             f"<body>\n<main>\n{body}\n</main>\n"
             + (f"<script>{script}</script>\n" if script else "")
             + "</body>\n</html>\n")
@@ -1873,7 +1982,8 @@ def build_html(cfg, digest):
                                  watched))
     out.append(f'<footer>Made by {APP} with {_h(cfg.model)}. '
                '<a href="index.html">All digests, and search</a></footer>')
-    return _page(f"{cfg.title} - {digest['now']:%Y-%m-%d}", "\n".join(out))
+    return _page(f"{cfg.title} - {digest['now']:%Y-%m-%d}", "\n".join(out),
+                 cfg.theme)
 
 
 def build_index(cfg, state):
@@ -1896,7 +2006,7 @@ def build_index(cfg, state):
             '<p class="empty" id="note"></p>\n<div id="results"></div>\n'
             '<ul class="digests" id="digests">\n'
             + ("\n".join(rows) or "<li>No digests yet.</li>") + "\n</ul>")
-    return _page(cfg.title, body, _SEARCH_SCRIPT)
+    return _page(cfg.title, body, cfg.theme, _SEARCH_SCRIPT)
 
 
 # The search on the index page.  The list of papers is a second file, which
@@ -2165,6 +2275,7 @@ def write_digest(cfg, state, digest):
     })
     state["digests"] = digests[-SEARCH_KEEP_DIGESTS:]
     update_search(cfg, digest, written[0].name)
+    apply_theme(cfg, state, index=False)  # the index is written next
     _atomic_write(SUMMARY_DIR / "index.html", build_index(cfg, state),
                   mode=0o644)
     return written
@@ -3021,6 +3132,42 @@ def ask_schedule(cfg):
         print("Please type 1, 2, 3, 4 or n.")
 
 
+def ask_theme(cfg):
+    """Ask which colours the digests should have; write the answer into
+    config.toml and into the digests' folder.  Returns the settings to go
+    on with, or None if the question was closed."""
+    print()
+    print("Which colours should the digests have?")
+    for number, (name, label) in enumerate(THEME_CHOICES, 1):
+        print(f"  {number}  {name:<10} {label}")
+    names = [name for name, _ in THEME_CHOICES]
+    while True:
+        try:
+            answer = input(f"Type a number from 1 to {len(names)} "
+                           f"(Enter keeps: {cfg.theme}): ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        answer = answer.strip().lower()
+        if answer == "":
+            return cfg
+        if answer.isdecimal() and 1 <= int(answer) <= len(names):
+            answer = names[int(answer) - 1]
+        if answer in names:
+            try:
+                cfg = _rewrite_config(lambda text: _with_setting(
+                    text, "digest", "theme", f'theme = "{answer}"'))
+            except ConfigError as error:
+                print(f"That could not be saved: {error}")
+                return cfg
+            apply_theme(cfg)
+            print(f"Saved: {answer}. Press d to see it. A digest that is "
+                  "open in your browser\nshows it once you reload the "
+                  "page.")
+            return cfg
+        print(f"Please type a number from 1 to {len(names)}.")
+
+
 def first_setup(cfg):
     """What a new folder is asked before anything else: the AI service,
     then the three questions.  Returns the settings to go on with, or None
@@ -3343,6 +3490,8 @@ def menu():
             if cfg is None:
                 return EX_OK  # a question was closed, not answered
             state = _load_state()
+        if cfg:
+            apply_theme(cfg)  # after an edit of [digest] theme by hand
         scheduled = schedule_status()
         print()
         print(f"{APP}  ({BASE_DIR})")
@@ -3381,6 +3530,7 @@ def menu():
         print("  t      Change the authors, topics and arXiv categories")
         print("  s      Automatic fetch: turn it on or off, or change how "
               "often")
+        print("  a      Appearance: choose the colours of the digests")
         print("  c      Open the settings file (config.toml)")
         print("  d      Open the list of digests")
         print("  q      Quit")
@@ -3412,6 +3562,8 @@ def menu():
             ask_what_to_read(cfg)
         elif choice == "s":
             ask_schedule(cfg)
+        elif choice == "a":
+            ask_theme(cfg)
         else:
             print("Press Enter, or type one of the letters above.")
 

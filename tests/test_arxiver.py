@@ -8,6 +8,7 @@ import email.message
 import io
 import json
 import os
+import re
 import sys
 import threading
 import tomllib
@@ -364,6 +365,8 @@ class Settings(unittest.TestCase):
             lambda raw: raw.pop("category")))
         self.assertIn("format", broken(
             lambda raw: raw["digest"].update(format="pdf")))
+        self.assertIn('"pink"', broken(
+            lambda raw: raw["digest"].update(theme="purple")))
         self.assertIn("provider", broken(
             lambda raw: raw["ai"].update(provider="claude")))
         self.assertIn("effort", broken(
@@ -372,6 +375,19 @@ class Settings(unittest.TestCase):
             lambda raw: raw["anthropic"].update(model=" ")))
         self.assertIn("[claude_code] effort", broken(
             lambda raw: raw["claude_code"].update(effort="lots")))
+
+    def test_theme(self):
+        raw = self.raw()
+        # Both settings files show the setting, for the menu to rewrite.
+        self.assertEqual(raw["digest"]["theme"], "auto")
+        shipped = tomllib.loads(SHIPPED.read_text(encoding="utf-8"))
+        self.assertEqual(shipped["digest"]["theme"], "auto")
+        self.assertEqual(arxiver.Config(raw).theme, "auto")
+        raw["digest"]["theme"] = " Pink "
+        self.assertEqual(arxiver.Config(raw).theme, "pink")
+        # A settings file from before there were themes.
+        del raw["digest"]["theme"]
+        self.assertEqual(arxiver.Config(raw).theme, "auto")
 
     def test_changing_the_rules_changes_the_cache_key(self):
         raw = self.raw()
@@ -890,6 +906,33 @@ class ProviderChoice(unittest.TestCase):
         self.assertEqual(self.schedule, [True, False])
         self.assertIsNone(self.answer(arxiver.ask_schedule))
 
+    def test_the_colours(self):
+        folder = self.folder / "summaries"
+        patch = mock.patch.object(arxiver, "SUMMARY_DIR", folder)
+        patch.start()
+        self.addCleanup(patch.stop)
+        # No digests yet: the answer is saved, and no folder is made.
+        cfg = self.answer(arxiver.ask_theme, "9", "4")
+        self.assertEqual(cfg.theme, "pink")
+        self.assertEqual(self.config.read_text(encoding="utf-8")
+                         .count('\ntheme = "pink"\n'), 1)
+        self.assertFalse(folder.exists())
+        # With digests, they get the new colours at once.  A name will do.
+        folder.mkdir()
+        cfg = self.answer(arxiver.ask_theme, "Nord")
+        self.assertEqual(cfg.theme, "nord")
+        self.assertIn("--bg: #2e3440;",
+                      (folder / "theme.css").read_text(encoding="utf-8"))
+        before = self.config.read_text(encoding="utf-8")
+        self.assertEqual(self.answer(arxiver.ask_theme, "").theme, "nord")
+        self.assertIsNone(self.answer(arxiver.ask_theme))
+        self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+        # A settings file from before there were themes gets the line.
+        self.assertEqual(
+            arxiver._with_setting('[digest]\ntitle = "x"\n', "digest",
+                                  "theme", 'theme = "dark"'),
+            '[digest]\ntheme = "dark"\ntitle = "x"\n')
+
     def test_lists_in_the_settings_text(self):
         text = ('[a]\nnames = [\n  "x]", # [note]\n  \'y\',\n]\nk = 1\n'
                 '[b]\nnames = ["z"]\n')
@@ -941,6 +984,138 @@ class Output(unittest.TestCase):
         self.assertEqual(page.count('<details class="section"'), 6)
         self.assertEqual(page.count('" open>'), 4)
         page.encode("ascii")  # the page itself is plain ASCII here
+
+    def themed(self, theme):
+        raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["digest"]["theme"] = theme
+        return arxiver.Config(raw)
+
+    def test_themes(self):
+        cfg = shipped_config()
+        page = arxiver.build_html(cfg, self.digest(cfg))
+        # "auto" is the look arXiver had before there were themes: light,
+        # or dark where the reader's computer is set to dark.
+        self.assertIn(
+            ":root { color-scheme: light dark; --bg: #faf9f6; "
+            "--card: #ffffff; --fg: #1d1c1a; --muted: #68645d; "
+            "--line: #e4e0d8; --accent: #a51d1d; --soft: #f3efe7; }\n"
+            "@media (prefers-color-scheme: dark) {\n"
+            "  :root { color-scheme: light dark; --bg: #171614; "
+            "--card: #1f1e1b; --fg: #ece8e1; --muted: #a09a90; "
+            "--line: #34322d; --accent: #f08c7d; --soft: #26241f; } }",
+            page)
+        # "dark" is the dark half of it, and "light" the light half.
+        for name in ("light", "dark"):
+            colours = arxiver.theme_css(name).split(";", 1)[1]
+            self.assertIn(colours, arxiver.theme_css("auto"))
+            self.assertIn(f"color-scheme: {name};", arxiver.theme_css(name))
+        # The file with the chosen colours comes after the page's own.
+        self.assertIn('<link rel="stylesheet" href="theme.css">', page)
+        self.assertLess(page.index("</style>"), page.index("<link "))
+        # The page uses the seven colours of a theme and no others.
+        self.assertEqual(set(re.findall(r"var\(--([a-z]+)\)", arxiver._CSS)),
+                         set(arxiver.THEME_COLOURS))
+        self.assertNotIn(":root", arxiver._CSS)
+        self.assertEqual([name for name, _ in arxiver.THEME_CHOICES],
+                         ["auto", "light", "dark", "pink", "nord", "dracula",
+                          "gruvbox", "solarized"])
+        for name, _ in arxiver.THEME_CHOICES[1:]:
+            cfg = self.themed(name)
+            css = arxiver.theme_css(name)
+            # Every theme sets every colour, so one replaces another.
+            self.assertEqual(re.findall(r"--([a-z]+): #[0-9a-f]{6};", css),
+                             list(arxiver.THEME_COLOURS))
+            for page in (arxiver.build_html(cfg, self.digest(cfg)),
+                         arxiver.build_index(cfg, {"digests": []})):
+                self.assertIn(f"<style>\n{css}\n", page)
+                self.assertEqual(page.count(":root"), 1)
+                self.assertNotIn("prefers-color-scheme", page)
+
+    def test_themes_are_readable(self):
+        def luminance(colour):
+            parts = [int(colour[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+            parts = [part / 12.92 if part <= 0.03928
+                     else ((part + 0.055) / 1.055) ** 2.4 for part in parts]
+            return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+        def contrast(one, other):
+            high, low = sorted((luminance(one), luminance(other)),
+                               reverse=True)
+            return (high + 0.05) / (low + 0.05)
+
+        # The contrast that WCAG asks of text: 4.5 to 1 at least (AA),
+        # and 7 to 1 (AAA) for what is read at length.
+        for name, _, scheme, colours in arxiver.THEMES:
+            colour = dict(zip(arxiver.THEME_COLOURS, colours.split(),
+                              strict=True))
+            with self.subTest(theme=name):
+                for back in ("bg", "card", "soft"):
+                    self.assertGreaterEqual(
+                        contrast(colour["fg"], colour[back]), 7)
+                    for text in ("muted", "accent"):
+                        self.assertGreaterEqual(
+                            contrast(colour[text], colour[back]), 4.5,
+                            f"{text} on {back}")
+                self.assertEqual(
+                    luminance(colour["bg"]) < luminance(colour["fg"]),
+                    scheme == "dark")
+
+    def test_theme_file(self):
+        import tempfile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name) / "summaries"
+        css, index = folder / "theme.css", folder / "index.html"
+        old, new = folder / "old.html", folder / "new.html"
+        state = {"digests": [{"file": "old.html"}, {"file": "new.html"},
+                             {"file": "gone.html"}, {"file": "notes.org"}]}
+        patch = mock.patch.multiple(
+            arxiver, SUMMARY_DIR=folder, _load_state=lambda: state)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def read(path):
+            return path.read_text(encoding="utf-8")
+
+        arxiver.apply_theme(self.themed("pink"))
+        self.assertFalse(folder.exists())  # no digests yet
+        folder.mkdir()
+        cfg = shipped_config()
+        link = '<link rel="stylesheet" href="theme.css">\n'
+        page = arxiver.build_html(cfg, self.digest(cfg))
+        new.write_text(page, encoding="utf-8")
+        # A digest from before there were themes has no link.
+        before = page.replace(link, "")
+        self.assertNotEqual(before, page)
+        old.write_text(before, encoding="utf-8")
+        (folder / "notes.org").write_text("* Notes", encoding="utf-8")
+        index.write_text("an older list", encoding="utf-8")
+        # "auto" is how such a digest looks anyway: it is left alone.
+        arxiver.apply_theme(cfg)
+        self.assertIn("prefers-color-scheme", read(css))
+        self.assertEqual(read(old), before)
+        self.assertIn(link, read(index))
+        # Another theme reaches it too, and the list of digests.
+        arxiver.apply_theme(self.themed("pink"))
+        self.assertIn(arxiver.theme_css("pink"), read(css))
+        self.assertEqual(read(old), page)
+        self.assertEqual(read(new), page)
+        self.assertEqual(read(folder / "notes.org"), "* Notes")
+        self.assertIn(arxiver.theme_css("pink"), read(index))
+        # Unchanged colours: nothing is written again.
+        with mock.patch.object(arxiver, "_atomic_write") as write:
+            arxiver.apply_theme(self.themed("pink"))
+            write.assert_not_called()
+        # While a digest is being written, its index is left to that.
+        arxiver.apply_theme(self.themed("nord"), state, index=False)
+        self.assertIn(arxiver.theme_css("nord"), read(css))
+        self.assertIn(arxiver.theme_css("pink"), read(index))
+        # A folder that cannot be written to does not stop a run.
+        with mock.patch.object(arxiver, "_atomic_write",
+                               side_effect=OSError("read-only")), \
+                mock.patch.object(arxiver, "log") as log:
+            arxiver.apply_theme(self.themed("dark"))
+            log.assert_called_once()
 
     def test_sections_follow_the_settings(self):
         raw = tomllib.loads((EXAMPLE).read_text(encoding="utf-8"))

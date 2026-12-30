@@ -35,6 +35,17 @@ title = "arXiv digest: trapped-ion quantum computing"
 # "html" opens in any web browser.  "org" is for Emacs Org mode.  "both"
 # writes the two side by side.
 format = "html"
+# The colours of the digest pages.  a in arXiver's menu asks this too.
+#   "auto"       light or dark, whichever your computer is set to
+#   "light"
+#   "dark"
+#   "pink"       dark, with pink
+#   "nord"       dark blue-grey
+#   "dracula"    dark, with purple
+#   "gruvbox"    dark and warm, with orange
+#   "solarized"  light, cream
+# A change shows in the digests you already have as well.
+theme = "auto"
 # Open the digest in your browser when a run finishes?
 #   "manual"  only after runs you start yourself
 #   "always"  also after automatic (scheduled) runs
