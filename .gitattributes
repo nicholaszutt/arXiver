@@ -2,3 +2,6 @@
 # the scripts also run on macOS and Linux after a checkout on Windows.
 * text=auto eol=lf
 *.bat text eol=crlf
+# The icon's files are not text.
+*.ico binary
+*.icns binary

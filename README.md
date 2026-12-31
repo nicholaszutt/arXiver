@@ -73,6 +73,9 @@ The first start takes a minute while uv downloads what it needs. A key is
 stored in your computer's own password store (Windows Credential Manager,
 macOS Keychain, or the Linux keyring), not in this folder.
 
+Afterwards, press `i` in the menu if you want an arXiver icon on your
+desktop that opens your digests.
+
 ## Using it
 
 Start arXiver the same way each time. The menu shows when it last ran:
@@ -88,6 +91,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | `a` | Appearance: choose the colours of the digests |
 | `c` | Open the settings file |
 | `d` | Open the list of all weeks and digests |
+| `i` | Put arXiver's icon on your desktop and among your programs |
 | `q` | Quit |
 
 **Fetching by hand.** Each fetch picks up from the last successful one, so
@@ -111,6 +115,18 @@ background programs there.
 Digests are saved in `summaries/`. `summaries/index.html` lists everything
 in two columns: each week's page on the left, each day's digest on the
 right, the newest first, under one search box.
+
+**An icon on your desktop.** Press `i` in the menu and arXiver puts its
+icon where you start programs and on your desktop: on Windows a shortcut on
+the Desktop and in the Start menu; on a Mac an application called arXiver
+in the Applications folder of your home folder, with a link to it on the
+Desktop (drag it to the Dock if you like); on Linux an entry among your
+applications and a file on the Desktop, which some desktops ask you to
+allow before it starts. Opening the icon shows the list of your weeks and
+digests in your browser. It does not fetch anything: that is what the
+automatic fetch is for, or starting arXiver itself. The icon remembers
+where this folder is, so press `i` again if you move or rename the folder.
+To be rid of the icon, delete it like any other file.
 
 **A week on one page.** Besides the daily digests, every week (Monday to
 Sunday) gets a page of its own that puts its digests together, so that you
@@ -282,6 +298,7 @@ arxiver.py run                  fetch whatever is new
 arxiver.py run --dry-run        fetch and count only: no AI calls, no files
 arxiver.py run --since DATE     report everything submitted since YYYY-MM-DD
 arxiver.py week                 open the page of the latest week
+arxiver.py icon                 put arXiver's icon on the desktop
 arxiver.py setup                enter or change the API key
 arxiver.py schedule on|off|status
 ```

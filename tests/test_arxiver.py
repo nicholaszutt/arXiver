@@ -1790,6 +1790,182 @@ class Week(unittest.TestCase):
             self.assertEqual(len(opened), 1)
 
 
+class Icon(unittest.TestCase):
+    """The icon for the desktop, which opens the list of weeks and
+    digests.  What Windows and macOS make of the files is not tested
+    here: only that the files are the ones meant."""
+
+    def setUp(self):
+        import tempfile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name).resolve()
+        self.home = folder / "home"
+        self.desktop = self.home / "Desktop"
+        self.desktop.mkdir(parents=True)
+        self.pages = folder / "My $Docs" / "arXiver" / "summaries"
+        self.index = self.pages / "index.html"
+        self.ran = []
+        self.user_dir = (1, "")  # what xdg-user-dir answers
+
+        def run_quiet(command):
+            self.ran.append(command)
+            return self.user_dir if command[0] == "xdg-user-dir" else (0, "")
+
+        for patch in (
+                mock.patch.multiple(
+                    arxiver, SUMMARY_DIR=self.pages, _run_quiet=run_quiet,
+                    DIGEST_DATA_DIR=folder / "data" / "digests",
+                    SEARCH_INDEX_PATH=folder / "data" / "search_index.json",
+                    STATE_PATH=folder / "data" / "state.json"),
+                mock.patch.object(Path, "home", return_value=self.home),
+                mock.patch.dict(os.environ, {
+                    "XDG_DATA_HOME": "",
+                    "APPDATA": str(self.home / "AppData" / "Roaming")})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.cfg = shipped_config()
+
+    def make(self, platform):
+        with mock.patch.object(sys, "platform", platform):
+            return arxiver.make_icon(self.cfg)
+
+    def test_the_icon_itself(self):
+        import xml.etree.ElementTree as ET
+        drawing = arxiver._icon_file("svg")
+        root = ET.fromstring(drawing.read_text(encoding="utf-8"))
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        # No letters: they would need a font that the computer may lack.
+        self.assertNotIn("<text", drawing.read_text(encoding="utf-8"))
+        self.assertTrue(arxiver._icon_file("ico").read_bytes().startswith(
+            b"\x00\x00\x01\x00"))
+        icns = arxiver._icon_file("icns").read_bytes()
+        self.assertEqual(icns[:4], b"icns")
+        self.assertEqual(int.from_bytes(icns[4:8], "big"), len(icns))
+        self.assertIsNone(arxiver._icon_file("bmp"))
+
+    def test_linux(self):
+        worked, message = self.make("linux")
+        self.assertTrue(worked)
+        entry = self.home / ".local/share/applications/arxiver.desktop"
+        on_desktop = self.desktop / "arXiver.desktop"
+        self.assertIn(f"  {entry}\n  {on_desktop}\n", message)
+        text = entry.read_text(encoding="utf-8")
+        self.assertEqual(text, on_desktop.read_text(encoding="utf-8"))
+        # The page's path is one quoted argument, its "$" guarded.
+        self.assertIn('\nExec=xdg-open "'
+                      + str(self.index).replace("$", "\\\\$") + '"\n', text)
+        self.assertIn(f"\nIcon={arxiver.ICON_DIR / 'arXiver.svg'}\n", text)
+        self.assertTrue(text.startswith("[Desktop Entry]\nType=Application"))
+        # A desktop starts only what is a program and trusted.
+        self.assertTrue(on_desktop.stat().st_mode & 0o100)
+        self.assertIn(["gio", "set", str(on_desktop), "metadata::trusted",
+                       "true"], self.ran)
+        # There was no digest yet: the icon opens a list that says so.
+        self.assertIn("No digests yet.",
+                      self.index.read_text(encoding="utf-8"))
+        # A list that is there is left alone.
+        self.index.write_text("mine", encoding="utf-8")
+        self.assertTrue(self.make("linux")[0])
+        self.assertEqual(self.index.read_text(encoding="utf-8"), "mine")
+
+    def test_awkward_folder_names(self):
+        text = arxiver._desktop_entry(
+            Path('/home/a b/My $Docs "100%" `x`\\y/index.html'), None)
+        self.assertIn('Exec=xdg-open "/home/a b/My \\\\$Docs \\\\"100%%\\\\" '
+                      '\\\\`x\\\\`\\\\\\\\y/index.html"\n', text)
+        self.assertNotIn("Icon=", text)
+        program, about = arxiver._mac_app(Path("/Users/a b/it's/index.html"))
+        self.assertEqual(program, "#!/bin/sh\nexec /usr/bin/open "
+                                  "'/Users/a b/it'\\''s/index.html'\n")
+        import plistlib
+        self.assertEqual(plistlib.loads(about)["CFBundleExecutable"],
+                         "arXiver")
+        from pathlib import PureWindowsPath
+        self.assertEqual(
+            arxiver._windows_shortcut(
+                PureWindowsPath(r"C:\Users\A B\arXiver\summaries\index.html"),
+                PureWindowsPath(r"C:\Users\A B\arXiver\icons\arXiver.ico")),
+            "[InternetShortcut]\r\n"
+            "URL=file:///C:/Users/A%20B/arXiver/summaries/index.html\r\n"
+            "IconFile=C:\\Users\\A B\\arXiver\\icons\\arXiver.ico\r\n"
+            "IconIndex=0\r\n")
+
+    def test_where_the_desktop_is(self):
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(arxiver._desktop_dir(), self.desktop)
+            # Another folder, if the system names one that exists.
+            other = self.home / "Schreibtisch"
+            self.user_dir = (0, str(other))
+            self.assertIsNone(arxiver._desktop_dir())
+            other.mkdir()
+            self.assertEqual(arxiver._desktop_dir(), other)
+            # The home folder is what the system names if there is none.
+            self.user_dir = (0, str(self.home))
+            self.assertEqual(arxiver._desktop_dir(), self.desktop)
+            self.desktop.rmdir()
+            self.assertIsNone(arxiver._desktop_dir())
+        # Without a desktop folder the icon is among the programs only.
+        worked, message = self.make("linux")
+        self.assertTrue(worked)
+        self.assertEqual(message.count("\n  "), 1)
+
+    def test_windows(self):
+        programs = (self.home / "AppData" / "Roaming" / "Microsoft"
+                    / "Windows" / "Start Menu" / "Programs")
+        # Neither a desktop nor a Start menu: said, not hidden.
+        self.desktop.rmdir()
+        worked, message = self.make("win32")
+        self.assertFalse(worked)
+        self.assertIn("Could not make the icon", message)
+        self.desktop.mkdir()
+        programs.mkdir(parents=True)
+        worked, message = self.make("win32")
+        self.assertTrue(worked)
+        expected = ("[InternetShortcut]\r\n"
+                    f"URL={self.index.as_uri()}\r\n"
+                    f"IconFile={arxiver.ICON_DIR / 'arXiver.ico'}\r\n"
+                    "IconIndex=0\r\n").encode("utf-8")
+        self.assertIn("My%20%24Docs", self.index.as_uri())
+        for folder in (self.desktop, programs):
+            self.assertEqual((folder / "arXiver.url").read_bytes(), expected)
+
+    def test_mac(self):
+        import plistlib
+        for _ in range(2):  # the second time over the first
+            worked, message = self.make("darwin")
+            self.assertTrue(worked)
+        app = self.home / "Applications" / "arXiver.app"
+        about = plistlib.loads(
+            (app / "Contents" / "Info.plist").read_bytes())
+        program = app / "Contents" / "MacOS" / about["CFBundleExecutable"]
+        self.assertEqual(program.read_text(encoding="utf-8"),
+                         f"#!/bin/sh\nexec /usr/bin/open '{self.index}'\n")
+        self.assertTrue(program.stat().st_mode & 0o100)
+        self.assertEqual(
+            (app / "Contents" / "Resources"
+             / f"{about['CFBundleIconFile']}.icns").read_bytes(),
+            arxiver._icon_file("icns").read_bytes())
+        link = self.desktop / "arXiver"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), app)
+        # Something of the user's own with that name is left alone.
+        link.unlink()
+        link.write_text("mine", encoding="utf-8")
+        worked, message = self.make("darwin")
+        self.assertTrue(worked)
+        self.assertEqual(link.read_text(encoding="utf-8"), "mine")
+        self.assertNotIn(str(link), message)
+
+    def test_from_the_command_line(self):
+        with mock.patch.multiple(arxiver, load_config=lambda: self.cfg), \
+                mock.patch.object(sys, "platform", "linux"), \
+                mock.patch("builtins.print") as printed:
+            self.assertEqual(arxiver.main(["icon"]), arxiver.EX_OK)
+        self.assertIn("arXiver's icon is made:", printed.call_args[0][0])
+        self.assertTrue((self.desktop / "arXiver.desktop").exists())
+
+
 class SchedulerFiles(unittest.TestCase):
     COMMAND = ["/home/a b/.local/bin/uv", "run", "--script",
                "/home/a b/My $Docs 100%/arxiver.py", "run", "--scheduled"]

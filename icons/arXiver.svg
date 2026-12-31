@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- arXiver's icon: a short list of papers, the best first.  The colours
+       are those of the theme "nico".  arXiver.ico (Windows) and
+       arXiver.icns (macOS) are this drawing at the usual sizes. -->
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="#212026" stroke="#44505c" stroke-width="4"/>
+  <circle cx="72" cy="86" r="14" fill="#fc831b"/>
+  <rect x="100" y="74" width="106" height="24" rx="12" fill="#ebdbb2"/>
+  <circle cx="72" cy="128" r="14" fill="#69a7dd"/>
+  <rect x="100" y="116" width="84" height="24" rx="12" fill="#ebdbb2"/>
+  <circle cx="72" cy="170" r="14" fill="#a89984"/>
+  <rect x="100" y="158" width="60" height="24" rx="12" fill="#a89984"/>
+</svg>

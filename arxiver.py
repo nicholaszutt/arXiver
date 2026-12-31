@@ -39,6 +39,7 @@ Usage
     arxiver.py run --dry-run        fetch and count only: no AI calls, no files
     arxiver.py run --since DATE     report everything submitted since DATE
     arxiver.py week                 open the page of the latest week's papers
+    arxiver.py icon                 put arXiver's icon on the desktop
     arxiver.py setup                enter or change the API key
     arxiver.py schedule on|off|status
 """
@@ -74,7 +75,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, urlopen
 
 APP = "arXiver"
-VERSION = "1.3"
+VERSION = "1.4"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -85,6 +86,7 @@ SEEN_PATH = DATA_DIR / "seen.json"
 SEARCH_INDEX_PATH = DATA_DIR / "search_index.json"
 SEARCH_DATA_NAME = "search-data.js"  # in summaries/, read by index.html
 THEME_FILE_NAME = "theme.css"  # in summaries/, linked from every page
+ICON_DIR = BASE_DIR / "icons"  # arXiver's icon: see make_icon
 # In summaries/, a week's papers together: this, the week's Monday, ".html".
 WEEK_FILE_PREFIX = "arXiver_week_"
 # What each digest holds, kept as data: a week's page is put together from
@@ -3702,7 +3704,8 @@ def first_setup(cfg):
     print()
     print("Saved. For finer control (the rule that says what belongs in "
           "each section,\nthe digest's title, who it is for), press c in "
-          "the menu.")
+          "the menu. For an icon on\nyour desktop that opens your digests, "
+          "press i.")
     return cfg
 
 
@@ -3980,6 +3983,180 @@ def _open_in_editor(path):
         print(f"Could not open {path}: {error}")
 
 
+# --------------------------------------------------------------------------
+# The icon: on the desktop and among the computer's programs, it opens the
+# list of weeks and digests in the browser
+#
+# What the icon starts is the page itself, not arXiver: nothing has to
+# start up, and no window with text appears.  It holds this folder's
+# place, so it is made again after the folder has moved.
+# --------------------------------------------------------------------------
+
+
+def _icon_file(ending):
+    """arXiver's icon as a file of the kind ENDING, or None if this
+    folder came without it."""
+    path = ICON_DIR / f"{APP}.{ending}"
+    return path if path.is_file() else None
+
+
+def _desktop_dir():
+    """The folder that the desktop shows, or None if there is none."""
+    path = None
+    try:
+        if sys.platform == "win32":
+            # Asked of Windows, because OneDrive often moves the folder.
+            import winreg
+            with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer"
+                    r"\User Shell Folders") as key:
+                path = Path(os.path.expandvars(
+                    winreg.QueryValueEx(key, "Desktop")[0]))
+        elif sys.platform != "darwin":
+            code, output = _run_quiet(["xdg-user-dir", "DESKTOP"])
+            if code == 0 and output:
+                path = Path(output)
+    except (OSError, ImportError, ValueError):
+        path = None
+    # xdg-user-dir names the home folder where there is no desktop folder.
+    if path is None or path == Path.home():
+        path = Path.home() / "Desktop"
+    return path if path.is_dir() else None
+
+
+def _windows_shortcut(index, icon):
+    """The text of a Windows shortcut (.url) that opens the page INDEX."""
+    lines = ["[InternetShortcut]", f"URL={index.as_uri()}"]
+    if icon:
+        lines += [f"IconFile={icon}", "IconIndex=0"]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _desktop_entry(index, icon):
+    """The text of a Linux desktop entry that opens the page INDEX."""
+    # The path as one quoted argument, then as a value of the file: each
+    # step puts a backslash before the characters it gives a meaning to.
+    argument = str(index)
+    for char in '\\"`$':
+        argument = argument.replace(char, "\\" + char)
+    argument = argument.replace("\\", "\\\\").replace("%", "%%")
+    lines = ["[Desktop Entry]", "Type=Application", "Version=1.0",
+             f"Name={APP}",
+             "Comment=The digests of new arXiv papers, by week and by day",
+             f'Exec=xdg-open "{argument}"']
+    if icon:
+        lines.append("Icon=" + str(icon).replace("\\", "\\\\"))
+    lines += ["Terminal=false", "Categories=Science;"]
+    return "\n".join(lines) + "\n"
+
+
+def _mac_app(index):
+    """What a macOS application that opens the page INDEX consists of:
+    (the program it runs, its Info.plist)."""
+    quoted = "'" + str(index).replace("'", "'\\''") + "'"
+    program = f"#!/bin/sh\nexec /usr/bin/open {quoted}\n"
+    about = plistlib.dumps({
+        "CFBundleName": APP, "CFBundleDisplayName": APP,
+        "CFBundleIdentifier": "com.arxiver.digests",
+        "CFBundleExecutable": APP, "CFBundleIconFile": APP,
+        "CFBundlePackageType": "APPL", "CFBundleVersion": VERSION,
+        "CFBundleShortVersionString": VERSION})
+    return program, about
+
+
+def _make_icon_windows(index):
+    text = _windows_shortcut(index, _icon_file("ico"))
+    try:  # the encoding Windows reads such a file in
+        data = text.encode("mbcs", "replace")
+    except LookupError:
+        data = text.encode("utf-8")
+    folders = [_desktop_dir()]
+    if os.environ.get("APPDATA"):
+        folders.append(Path(os.environ["APPDATA"]) / "Microsoft" / "Windows"
+                       / "Start Menu" / "Programs")
+    made = []
+    for folder in folders:
+        if folder and folder.is_dir():
+            path = folder / f"{APP}.url"
+            path.write_bytes(data)
+            made.append(path)
+    return made
+
+
+def _make_icon_mac(index):
+    app = Path.home() / "Applications" / f"{APP}.app"
+    program, about = _mac_app(index)
+    (app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+    (app / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
+    (app / "Contents" / "Info.plist").write_bytes(about)
+    script = app / "Contents" / "MacOS" / APP
+    script.write_text(program, encoding="utf-8")
+    script.chmod(0o755)
+    if _icon_file("icns"):
+        shutil.copyfile(_icon_file("icns"),
+                        app / "Contents" / "Resources" / f"{APP}.icns")
+    os.utime(app)  # so that the Finder looks at it again
+    made = [app]
+    desktop = _desktop_dir()
+    if desktop:
+        link = desktop / APP
+        if link.is_symlink():
+            link.unlink()
+        if not link.exists():
+            link.symlink_to(app)
+            made.append(link)
+    return made
+
+
+def _make_icon_linux(index):
+    text = _desktop_entry(index, _icon_file("svg"))
+    data_home = Path(os.environ.get("XDG_DATA_HOME")
+                     or Path.home() / ".local" / "share")
+    entry = data_home / "applications" / "arxiver.desktop"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text(text, encoding="utf-8")
+    made = [entry]
+    desktop = _desktop_dir()
+    if desktop:
+        path = desktop / f"{APP}.desktop"
+        path.write_text(text, encoding="utf-8")
+        # A desktop only starts what is marked as a program and trusted.
+        path.chmod(0o755)
+        _run_quiet(["gio", "set", str(path), "metadata::trusted", "true"])
+        made.append(path)
+    return made
+
+
+def make_icon(cfg):
+    """Put arXiver's icon among the computer's programs and on the
+    desktop.  Returns (it worked, what to tell the user)."""
+    index = SUMMARY_DIR / "index.html"
+    try:
+        if not index.is_file():  # no digest yet: a list that says so
+            SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
+            apply_theme(cfg, index=False)
+            write_lists(cfg)
+        index = index.resolve()
+        if sys.platform == "win32":
+            made = _make_icon_windows(index)
+        elif sys.platform == "darwin":
+            made = _make_icon_mac(index)
+        else:
+            made = _make_icon_linux(index)
+    except (OSError, ValueError) as error:
+        return False, f"Could not make the icon: {error}"
+    if not made:
+        return False, ("Could not make the icon: found neither a desktop "
+                       "folder nor a place for programs.")
+    return True, (
+        f"{APP}'s icon is made:\n"
+        + "".join(f"  {path}\n" for path in made)
+        + "It opens the list of your weeks and digests in your browser. "
+        "If you move or\nrename this folder, make the icon again. To be "
+        "rid of it, delete it like any\nother file.")
+
+
 def menu():
     while True:
         # Settings are read afresh each time, so edits take effect at once.
@@ -4041,6 +4218,8 @@ def menu():
         print("  a      Appearance: choose the colours of the digests")
         print("  c      Open the settings file (config.toml)")
         print("  d      Open the list of weeks and digests")
+        print("  i      Icon: put arXiver on your desktop and among your "
+              "programs")
         print("  q      Quit")
         try:
             choice = input("> ").strip().lower()
@@ -4074,6 +4253,8 @@ def menu():
             ask_theme(cfg)
         elif choice == "w":
             open_week(cfg)
+        elif choice == "i":
+            print(make_icon(cfg)[1])
         else:
             print("Press Enter, or type one of the letters above.")
 
@@ -4125,6 +4306,9 @@ def main(argv=None):
     commands.add_parser("setup", help="enter or change the API key")
     commands.add_parser(
         "week", help="open the page with the latest week's papers together")
+    commands.add_parser(
+        "icon", help="put arXiver's icon on the desktop and among the "
+        "computer's programs")
     schedule_parser = commands.add_parser(
         "schedule", help="turn the automatic daily fetch on or off")
     schedule_parser.add_argument("action", choices=("on", "off", "status"))
@@ -4153,6 +4337,10 @@ def main(argv=None):
         return EX_OK if setup_key(cfg) else EX_FAILED
     if command == "week":
         return open_week(cfg)
+    if command == "icon":
+        worked, message = make_icon(cfg)
+        print(message)
+        return EX_OK if worked else EX_FAILED
     return cmd_run(cfg, args)
 
 
