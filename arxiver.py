@@ -60,6 +60,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import tomllib
@@ -75,7 +76,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, urlopen
 
 APP = "arXiver"
-VERSION = "1.4"
+VERSION = "1.5"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -3988,9 +3989,17 @@ def _open_in_editor(path):
 # list of weeks and digests in the browser
 #
 # What the icon starts is the page itself, not arXiver: nothing has to
-# start up, and no window with text appears.  It holds this folder's
-# place, so it is made again after the folder has moved.
+# start up, and no window with text appears.  Beside it, among the
+# programs, is a second entry, "arXiver settings", which starts arXiver's
+# menu in a terminal window; on Linux the icon also has it under the right
+# mouse button.  (Windows and macOS give an icon no entry of its own
+# there, and Windows's "Run as administrator" would mean just that.)
+# Both hold this folder's place, so they are made again after the folder
+# has moved.
 # --------------------------------------------------------------------------
+
+SETTINGS_NAME = f"{APP} settings"
+_SETTINGS_ABOUT = "Fetch now, or change what arXiver reads and when"
 
 
 def _icon_file(ending):
@@ -4033,36 +4042,104 @@ def _windows_shortcut(index, icon):
     return "\r\n".join(lines) + "\r\n"
 
 
-def _desktop_entry(index, icon):
-    """The text of a Linux desktop entry that opens the page INDEX."""
-    # The path as one quoted argument, then as a value of the file: each
-    # step puts a backslash before the characters it gives a meaning to.
-    argument = str(index)
+def _launcher():
+    """The file in this folder that starts arXiver's menu on this
+    computer, or None if the folder came without it."""
+    name = {"win32": f"{APP}.bat", "darwin": f"{APP}.command"}.get(
+        sys.platform, f"{APP}.sh")
+    path = BASE_DIR / name
+    return path if path.is_file() else None
+
+
+def _exec_argument(path):
+    """PATH as one quoted argument of a desktop entry's Exec line."""
+    # First as a quoted argument, then as a value of the file: each step
+    # puts a backslash before the characters it gives a meaning to.
+    argument = str(path)
     for char in '\\"`$':
         argument = argument.replace(char, "\\" + char)
-    argument = argument.replace("\\", "\\\\").replace("%", "%%")
+    return '"' + argument.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+
+def _desktop_entry(index, icon, settings=None):
+    """The text of a Linux desktop entry that opens the page INDEX.
+    SETTINGS is the entry that starts arXiver's menu (see
+    _settings_entry), if there is one: the icon then offers it under the
+    right mouse button."""
     lines = ["[Desktop Entry]", "Type=Application", "Version=1.0",
              f"Name={APP}",
              "Comment=The digests of new arXiv papers, by week and by day",
-             f'Exec=xdg-open "{argument}"']
+             f"Exec=xdg-open {_exec_argument(index)}"]
     if icon:
         lines.append("Icon=" + str(icon).replace("\\", "\\\\"))
     lines += ["Terminal=false", "Categories=Science;"]
+    if settings:
+        # An entry of this kind cannot ask for a terminal itself, so it
+        # starts the one that can.
+        lines += ["Actions=settings;", "", "[Desktop Action settings]",
+                  "Name=Settings, and fetch now",
+                  f"Exec=gio launch {_exec_argument(settings)}"]
     return "\n".join(lines) + "\n"
 
 
-def _mac_app(index):
-    """What a macOS application that opens the page INDEX consists of:
-    (the program it runs, its Info.plist)."""
-    quoted = "'" + str(index).replace("'", "'\\''") + "'"
+def _settings_entry(launcher, icon):
+    """The text of a Linux desktop entry that starts arXiver's menu, by
+    LAUNCHER, in a terminal."""
+    lines = ["[Desktop Entry]", "Type=Application", "Version=1.0",
+             f"Name={SETTINGS_NAME}", f"Comment={_SETTINGS_ABOUT}",
+             # Through sh: a desktop takes an entry whose program has a
+             # "%" in its path for broken.
+             f"Exec=sh {_exec_argument(launcher)}"]
+    if icon:
+        lines.append("Icon=" + str(icon).replace("\\", "\\\\"))
+    lines += ["Terminal=true", "Categories=Science;"]
+    return "\n".join(lines) + "\n"
+
+
+def _mac_app(target, name=APP):
+    """What a macOS application called NAME that opens TARGET (a page, or
+    the file that starts arXiver's menu) consists of: (the program it
+    runs, its Info.plist)."""
+    quoted = "'" + str(target).replace("'", "'\\''") + "'"
     program = f"#!/bin/sh\nexec /usr/bin/open {quoted}\n"
     about = plistlib.dumps({
-        "CFBundleName": APP, "CFBundleDisplayName": APP,
-        "CFBundleIdentifier": "com.arxiver.digests",
+        "CFBundleName": name, "CFBundleDisplayName": name,
+        "CFBundleIdentifier": "com.arxiver."
+        + ("digests" if name == APP else "settings"),
         "CFBundleExecutable": APP, "CFBundleIconFile": APP,
         "CFBundlePackageType": "APPL", "CFBundleVersion": VERSION,
         "CFBundleShortVersionString": VERSION})
     return program, about
+
+
+def _windows_link(link, target, icon):
+    """Make the Windows shortcut LINK (.lnk) that starts TARGET in its
+    own folder.  True if it is there afterwards.  Windows writes such a
+    file itself; the names reach it as environment variables, so that no
+    character in them needs guarding."""
+    script = (
+        "$s = (New-Object -ComObject WScript.Shell)"
+        ".CreateShortcut($env:ARXIVER_LINK);"
+        "$s.TargetPath = $env:ARXIVER_TARGET;"
+        "$s.WorkingDirectory = $env:ARXIVER_FOLDER;"
+        "$s.Description = $env:ARXIVER_ABOUT;"
+        "if ($env:ARXIVER_ICON) { $s.IconLocation = $env:ARXIVER_ICON };"
+        "$s.Save()")
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             script],
+            env={**os.environ, "ARXIVER_LINK": str(link),
+                 "ARXIVER_TARGET": str(target),
+                 "ARXIVER_FOLDER": str(Path(target).parent),
+                 "ARXIVER_ABOUT": _SETTINGS_ABOUT,
+                 "ARXIVER_ICON": f"{icon},0" if icon else ""},
+            timeout=60, check=False, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return Path(link).is_file()
 
 
 def _make_icon_windows(index):
@@ -4071,22 +4148,24 @@ def _make_icon_windows(index):
         data = text.encode("mbcs", "replace")
     except LookupError:
         data = text.encode("utf-8")
-    folders = [_desktop_dir()]
+    programs = None
     if os.environ.get("APPDATA"):
-        folders.append(Path(os.environ["APPDATA"]) / "Microsoft" / "Windows"
-                       / "Start Menu" / "Programs")
+        programs = (Path(os.environ["APPDATA"]) / "Microsoft" / "Windows"
+                    / "Start Menu" / "Programs")
     made = []
-    for folder in folders:
+    for folder in (_desktop_dir(), programs):
         if folder and folder.is_dir():
             path = folder / f"{APP}.url"
             path.write_bytes(data)
             made.append(path)
+    if programs and programs.is_dir() and _launcher():
+        link = programs / f"{SETTINGS_NAME}.lnk"
+        if _windows_link(link, _launcher(), _icon_file("ico")):
+            made.append(link)
     return made
 
 
-def _make_icon_mac(index):
-    app = Path.home() / "Applications" / f"{APP}.app"
-    program, about = _mac_app(index)
+def _write_mac_app(app, program, about):
     (app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
     (app / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
     (app / "Contents" / "Info.plist").write_bytes(about)
@@ -4097,6 +4176,12 @@ def _make_icon_mac(index):
         shutil.copyfile(_icon_file("icns"),
                         app / "Contents" / "Resources" / f"{APP}.icns")
     os.utime(app)  # so that the Finder looks at it again
+    return app
+
+
+def _make_icon_mac(index):
+    folder = Path.home() / "Applications"
+    app = _write_mac_app(folder / f"{APP}.app", *_mac_app(index))
     made = [app]
     desktop = _desktop_dir()
     if desktop:
@@ -4106,15 +4191,27 @@ def _make_icon_mac(index):
         if not link.exists():
             link.symlink_to(app)
             made.append(link)
+    if _launcher():
+        # A file of this kind opens in the Terminal.
+        made.append(_write_mac_app(
+            folder / f"{SETTINGS_NAME}.app",
+            *_mac_app(_launcher(), SETTINGS_NAME)))
     return made
 
 
 def _make_icon_linux(index):
-    text = _desktop_entry(index, _icon_file("svg"))
     data_home = Path(os.environ.get("XDG_DATA_HOME")
                      or Path.home() / ".local" / "share")
-    entry = data_home / "applications" / "arxiver.desktop"
-    entry.parent.mkdir(parents=True, exist_ok=True)
+    folder = data_home / "applications"
+    folder.mkdir(parents=True, exist_ok=True)
+    icon = _icon_file("svg")
+    settings = None
+    if _launcher():
+        settings = folder / "arxiver-settings.desktop"
+        settings.write_text(_settings_entry(_launcher(), icon),
+                            encoding="utf-8")
+    text = _desktop_entry(index, icon, settings)
+    entry = folder / "arxiver.desktop"
     entry.write_text(text, encoding="utf-8")
     made = [entry]
     desktop = _desktop_dir()
@@ -4125,6 +4222,8 @@ def _make_icon_linux(index):
         path.chmod(0o755)
         _run_quiet(["gio", "set", str(path), "metadata::trusted", "true"])
         made.append(path)
+    if settings:
+        made.append(settings)
     return made
 
 
@@ -4149,12 +4248,18 @@ def make_icon(cfg):
     if not made:
         return False, ("Could not make the icon: found neither a desktop "
                        "folder nor a place for programs.")
-    return True, (
-        f"{APP}'s icon is made:\n"
-        + "".join(f"  {path}\n" for path in made)
-        + "It opens the list of your weeks and digests in your browser. "
-        "If you move or\nrename this folder, make the icon again. To be "
-        "rid of it, delete it like any\nother file.")
+    words = "It opens the list of your weeks and digests in your browser."
+    if any("settings" in path.name for path in made):
+        words += (f' For this menu, open "{SETTINGS_NAME}" beside it among '
+                  "your programs"
+                  + ("" if sys.platform in ("win32", "darwin") else
+                     ", or click the icon with the right mouse button")
+                  + ".")
+    words += (" If you move or rename this folder, make the icon again. To "
+              "be rid of it, delete it like any other file.")
+    return True, (f"{APP}'s icon is made:\n"
+                  + "".join(f"  {path}\n" for path in made)
+                  + textwrap.fill(words, 76))
 
 
 def menu():

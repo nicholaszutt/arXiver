@@ -1807,6 +1807,13 @@ class Icon(unittest.TestCase):
         self.index = self.pages / "index.html"
         self.ran = []
         self.user_dir = (1, "")  # what xdg-user-dir answers
+        self.links = []  # the shortcuts that Windows was asked to make
+        self.real_link = arxiver._windows_link
+
+        def windows_link(link, target, icon):
+            self.links.append((link, target, icon))
+            link.write_bytes(b"a shortcut")
+            return True
 
         def run_quiet(command):
             self.ran.append(command)
@@ -1815,6 +1822,7 @@ class Icon(unittest.TestCase):
         for patch in (
                 mock.patch.multiple(
                     arxiver, SUMMARY_DIR=self.pages, _run_quiet=run_quiet,
+                    _windows_link=windows_link,
                     DIGEST_DATA_DIR=folder / "data" / "digests",
                     SEARCH_INDEX_PATH=folder / "data" / "search_index.json",
                     STATE_PATH=folder / "data" / "state.json"),
@@ -1848,9 +1856,23 @@ class Icon(unittest.TestCase):
         worked, message = self.make("linux")
         self.assertTrue(worked)
         entry = self.home / ".local/share/applications/arxiver.desktop"
+        settings = entry.with_name("arxiver-settings.desktop")
         on_desktop = self.desktop / "arXiver.desktop"
-        self.assertIn(f"  {entry}\n  {on_desktop}\n", message)
+        self.assertIn(f"  {entry}\n  {on_desktop}\n  {settings}\n", message)
+        # The second entry starts arXiver's menu in a terminal, and the
+        # icon has it under the right mouse button.
+        self.assertIn('open "arXiver settings" beside it', message)
+        self.assertIn("right mouse button", message)
+        launcher = Path(arxiver.__file__).parent / "arXiver.sh"
+        menu = settings.read_text(encoding="utf-8")
+        self.assertIn('\nName=arXiver settings\n', menu)
+        self.assertIn(f'\nExec=sh "{launcher}"\n', menu)
+        self.assertIn("\nTerminal=true\n", menu)
         text = entry.read_text(encoding="utf-8")
+        self.assertTrue(text.endswith(
+            "\nActions=settings;\n\n[Desktop Action settings]\n"
+            "Name=Settings, and fetch now\n"
+            f'Exec=gio launch "{settings}"\n'))
         self.assertEqual(text, on_desktop.read_text(encoding="utf-8"))
         # The page's path is one quoted argument, its "$" guarded.
         self.assertIn('\nExec=xdg-open "'
@@ -1875,6 +1897,12 @@ class Icon(unittest.TestCase):
         self.assertIn('Exec=xdg-open "/home/a b/My \\\\$Docs \\\\"100%%\\\\" '
                       '\\\\`x\\\\`\\\\\\\\y/index.html"\n', text)
         self.assertNotIn("Icon=", text)
+        self.assertNotIn("Actions", text)
+        # The menu is started through sh: its own path may hold a "%",
+        # and a desktop takes such a program for missing.
+        self.assertIn('\nExec=sh "/home/a b/100%% sure/arXiver.sh"\n',
+                      arxiver._settings_entry(
+                          Path("/home/a b/100% sure/arXiver.sh"), None))
         program, about = arxiver._mac_app(Path("/Users/a b/it's/index.html"))
         self.assertEqual(program, "#!/bin/sh\nexec /usr/bin/open "
                                   "'/Users/a b/it'\\''s/index.html'\n")
@@ -1905,10 +1933,23 @@ class Icon(unittest.TestCase):
             self.assertEqual(arxiver._desktop_dir(), self.desktop)
             self.desktop.rmdir()
             self.assertIsNone(arxiver._desktop_dir())
-        # Without a desktop folder the icon is among the programs only.
+        # Without a desktop folder the two are among the programs only.
         worked, message = self.make("linux")
         self.assertTrue(worked)
-        self.assertEqual(message.count("\n  "), 1)
+        self.assertEqual(message.count("\n  "), 2)
+
+    def test_a_folder_without_its_launchers(self):
+        """Only arxiver.py was copied: the icon, and no second entry."""
+        with mock.patch.object(arxiver, "BASE_DIR", self.home):
+            for platform, count in (("linux", 2), ("darwin", 2),
+                                    ("win32", 1)):
+                worked, message = self.make(platform)
+                self.assertTrue(worked)
+                self.assertEqual(message.count("\n  "), count)
+                self.assertNotIn("settings", message)
+        self.assertEqual(self.links, [])
+        self.assertNotIn("Actions", (self.desktop / "arXiver.desktop")
+                         .read_text(encoding="utf-8"))
 
     def test_windows(self):
         programs = (self.home / "AppData" / "Roaming" / "Microsoft"
@@ -1929,6 +1970,36 @@ class Icon(unittest.TestCase):
         self.assertIn("My%20%24Docs", self.index.as_uri())
         for folder in (self.desktop, programs):
             self.assertEqual((folder / "arXiver.url").read_bytes(), expected)
+        # In the Start menu, a second shortcut starts arXiver's menu.
+        folder = Path(arxiver.__file__).parent
+        self.assertEqual(self.links, [(
+            programs / "arXiver settings.lnk", folder / "arXiver.bat",
+            folder / "icons" / "arXiver.ico")])
+        self.assertIn(f"  {programs / 'arXiver settings.lnk'}\n", message)
+        self.assertNotIn("right mouse button", message)
+
+    def test_asking_windows_for_a_shortcut(self):
+        calls = []
+
+        def run(command, **how):
+            calls.append((command, how["env"]))
+            if len(calls) == 2:
+                Path(how["env"]["ARXIVER_LINK"]).write_bytes(b"made")
+
+        link = self.home / "arXiver settings.lnk"
+        target = Path(r"C:\Users\A & B\arXiver $1\arXiver.bat")
+        with mock.patch.object(arxiver, "_windows_link", self.real_link), \
+                mock.patch.object(arxiver.subprocess, "run", run):
+            # Windows did not make it: said so, not taken for done.
+            self.assertFalse(arxiver._windows_link(link, target, None))
+            self.assertTrue(arxiver._windows_link(link, target, "i.ico"))
+        command, env = calls[1]
+        self.assertEqual(command[0], "powershell")
+        # The names travel as environment variables, not in the command.
+        self.assertNotIn("A & B", " ".join(command))
+        self.assertEqual(env["ARXIVER_TARGET"], str(target))
+        self.assertEqual(env["ARXIVER_ICON"], "i.ico,0")
+        self.assertEqual(calls[0][1]["ARXIVER_ICON"], "")
 
     def test_mac(self):
         import plistlib
@@ -1949,6 +2020,19 @@ class Icon(unittest.TestCase):
         link = self.desktop / "arXiver"
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.resolve(), app)
+        # A second application starts arXiver's menu, in the Terminal.
+        menu = self.home / "Applications" / "arXiver settings.app"
+        about_menu = plistlib.loads(
+            (menu / "Contents" / "Info.plist").read_bytes())
+        self.assertEqual(about_menu["CFBundleName"], "arXiver settings")
+        self.assertNotEqual(about_menu["CFBundleIdentifier"],
+                            about["CFBundleIdentifier"])
+        launcher = Path(arxiver.__file__).parent / "arXiver.command"
+        self.assertEqual(
+            (menu / "Contents" / "MacOS" / "arXiver").read_text(
+                encoding="utf-8"),
+            f"#!/bin/sh\nexec /usr/bin/open '{launcher}'\n")
+        self.assertIn(f"  {menu}\n", message)
         # Something of the user's own with that name is left alone.
         link.unlink()
         link.write_text("mine", encoding="utf-8")
