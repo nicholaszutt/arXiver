@@ -1311,6 +1311,338 @@ class Output(unittest.TestCase):
         self.assertIn("*** Chris Monroe: Gates <for> qudits & more", text)
 
 
+class Week(unittest.TestCase):
+    """The page that puts the digests of the last days together."""
+
+    def setUp(self):
+        import tempfile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name)
+        self.pages = folder / "summaries"
+        self.data = folder / "data" / "digests"
+        patch = mock.patch.multiple(
+            arxiver, SUMMARY_DIR=self.pages, DIGEST_DATA_DIR=self.data,
+            SEARCH_INDEX_PATH=folder / "data" / "search_index.json",
+            STATE_PATH=folder / "data" / "state.json")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+        self.raw["watched_authors"]["names"] = ["Chris Monroe"]
+        self.cfg = arxiver.Config(self.raw)
+        self.state = {}
+
+    def paper(self, number, name=None, score=None, authors=("Ada Lovelace",)):
+        paper = {"title": f"Paper {number}", "authors": list(authors),
+                 "date": utc(2026, 12, 20, 18),
+                 "arxiv_id": f"2612.0000{number}v1",
+                 "url": f"https://arxiv.org/abs/2612.0000{number}v1",
+                 "abstract": f"Abstract {number} <b>."}
+        if name:
+            paper["analysis"] = (f"{name}\nScore: {score}\nThis paper "
+                                 f"discusses thing {number}.")
+        return paper
+
+    def digest(self, when, papers, watched=(), warnings=(), cfg=None):
+        cfg = cfg or self.cfg
+        buckets = {c["name"]: [] for c in cfg.categories}
+        for paper in papers:
+            buckets[paper["analysis"].split("\n")[0]].append(paper)
+        for name in buckets:
+            buckets[name] = arxiver._by_score(buckets[name])
+        return arxiver.write_digest(cfg, self.state, {
+            "now": when, "coverage": "Coverage.",
+            "warnings": list(warnings), "buckets": buckets,
+            "unclassified": [], "watched": list(watched),
+            "total": len(papers)})
+
+    def week(self, when=utc(2026, 12, 30, 9), cfg=None):
+        return arxiver.build_week(cfg or self.cfg, self.state, when)
+
+    def three_digests(self):
+        """Digests of 22, 26 and 29 December; the first is too old for
+        the page of 30 December."""
+        self.digest(utc(2026, 12, 22, 9), [self.paper(1, "TRAPPED-IONS", 10)])
+        self.digest(utc(2026, 12, 26, 9), [
+            self.paper(2, "TRAPPED-IONS", 9),
+            self.paper(3, "UNRELATED", 5)])
+        # Paper 4 is by a watched author; the search for those authors
+        # brings it once more, without an analysis, and paper 6, which is
+        # in none of the arXiv categories that are read.
+        by_watched = ("Ada Lovelace", "C. Monroe")
+        again = dict(self.paper(4, authors=by_watched),
+                     watched_name="Chris Monroe")
+        outside = dict(self.paper(6, authors=by_watched),
+                       watched_name="Chris Monroe")
+        self.digest(utc(2026, 12, 29, 9), [
+            self.paper(4, "TRAPPED-IONS", 9, authors=by_watched),
+            self.paper(5, "UNRELATED", 8)],
+            watched=[again, outside], warnings=["Something <odd>."])
+
+    def titles(self, page, section):
+        """The papers under the section titled SECTION, in order."""
+        return re.findall(r'">(Paper \d)</a></h3>',
+                          self.section(page, section))
+
+    def section(self, page, heading):
+        # A section ends on a line of its own; an abstract's ends within.
+        return page.split(f"<h2>{heading}</h2>", 1)[1].split(
+            "\n</details>")[0]
+
+    def test_the_days_together(self):
+        self.three_digests()
+        # Writing a digest writes this page, as of that moment.
+        self.assertEqual(
+            (self.pages / "week.html").read_text(encoding="utf-8"),
+            self.week(utc(2026, 12, 29, 9)))
+        page = self.week()
+        self.assertIn("The last 7 days, 23 December to 30 December 2026 "
+                      "&middot; updated Wednesday 30 December 2026, 09:00 "
+                      "UTC", page)
+        self.assertIn("5 papers from 2 digests", page)
+        self.assertNotIn("Paper 1", page)  # eight days old
+        # One set of top picks for all the days: the best-scored first
+        # and, of equals, the newest.
+        self.assertEqual(self.titles(page, "Top picks"),
+                         ["Paper 4", "Paper 2", "Paper 5"])
+        self.assertEqual(self.titles(page, "Trapped-ion papers"),
+                         ["Paper 4", "Paper 2"])
+        self.assertEqual(self.titles(page, "Unrelated papers"),
+                         ["Paper 5", "Paper 3"])
+        # A watched author's paper has its summary and score here, which
+        # the search for the authors alone does not bring.
+        self.assertEqual(self.titles(page, "Authors you follow"),
+                         ["Paper 4", "Paper 6"])
+        watched = self.section(page, "Authors you follow")
+        self.assertEqual(watched.count(
+            '<span class="badge">Chris Monroe</span>'), 2)
+        self.assertIn("This paper discusses thing 4.", watched)
+        self.assertIn("Relevance 9/10", watched)
+        # Each paper says which digest it came in, and the latest
+        # digest's are marked.
+        self.assertIn('<article class="paper" data-day="20261229">\n'
+                      '<h3><span class="score high" title="How much this '
+                      'is worth your time, from 1 to 10">Relevance 9/10'
+                      '</span><span class="new">New</span>'
+                      '<a href="https://arxiv.org/abs/2612.00004v1">', page)
+        self.assertIn('<a href="arXiver_20261229.html">digest of Tue 29 Dec'
+                      "</a>", page)
+        self.assertIn('data-day="20261226">\n<h3><span class="score high" '
+                      'title="How much this is worth your time, from 1 to '
+                      '10">Relevance 9/10</span><a href=', page)
+        # The buttons that show one day only.
+        self.assertIn('data-day="" aria-pressed="true">All 2 days<b>5</b>'
+                      "</button>", page)
+        self.assertLess(page.index(">Tue 29 Dec<b>3</b></button>"),
+                        page.index(">Sat 26 Dec<b>2</b></button>"))
+        # Only the latest digest's warnings, with its day.
+        self.assertIn('<p class="warning">Tue 29 Dec: Something &lt;odd&gt;.'
+                      "</p>", page)
+        self.assertIn("Abstract 5 &lt;b&gt;.", page)
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertNotIn("</", script)
+        self.assertNotIn("innerHTML", script)
+        self.assertIn("days >= 4", script)
+        page.encode("ascii")
+        # The other pages lead here.
+        self.assertIn('<a class="button" href="week.html">The last 7 days '
+                      "on one page</a>",
+                      (self.pages / "index.html").read_text(encoding="utf-8"))
+        self.assertIn('<a href="week.html">The last 7 days together</a>',
+                      (self.pages / "arXiver_20261229.html").read_text(
+                          encoding="utf-8"))
+
+    def test_one_digest_and_none(self):
+        page = self.week()
+        self.assertIn("No digest was made in the last 7 days.", page)
+        self.assertNotIn('id="days"', page)
+        self.assertIsNone(arxiver.write_week(self.cfg, self.state))
+        self.digest(utc(2026, 12, 29, 9), [self.paper(4, "TRAPPED-IONS", 9)])
+        page = self.week()
+        self.assertIn("1 paper from 1 digest,", page)
+        # With one digest nothing is newer than the rest, and one day
+        # needs no buttons.
+        self.assertNotIn('class="new"', page)
+        self.assertNotIn('id="days"', page)
+        self.assertIn('<p class="empty">Nothing here.</p>', page)
+        self.assertIn('<p class="empty" hidden>Nothing here.</p>', page)
+
+    def test_a_paper_in_two_digests_is_shown_once(self):
+        self.digest(utc(2026, 12, 26, 9), [self.paper(2, "UNRELATED", 3)])
+        self.digest(utc(2026, 12, 29, 9), [self.paper(2, "TRAPPED-IONS", 9)])
+        page = self.week()
+        self.assertEqual(self.titles(page, "Trapped-ion papers"), ["Paper 2"])
+        self.assertEqual(self.titles(page, "Unrelated papers"), [])
+        self.assertIn("1 paper from 2 digests", page)
+
+    def test_settings(self):
+        self.three_digests()
+
+        def cfg(**week):
+            raw = dict(self.raw, week=week)
+            return arxiver.Config(raw)
+
+        self.assertEqual((self.cfg.week_days, self.cfg.week_top_picks),
+                         (7, 10))
+        # Both settings files show the settings.
+        for path in (EXAMPLE, SHIPPED):
+            self.assertEqual(
+                tomllib.loads(path.read_text(encoding="utf-8"))["week"],
+                {"days": 7, "top_picks": 10})
+        page = self.week(cfg=cfg(days=2, top_picks=1))
+        self.assertIn("The last 2 days, 28 December to 30 December", page)
+        self.assertEqual(self.titles(page, "Top picks"), ["Paper 4"])
+        self.assertNotIn("Paper 2", page)
+        self.assertIn("The last day,", self.week(cfg=cfg(days=1)))
+        self.assertNotIn("Top picks", self.week(cfg=cfg(top_picks=0)))
+        with self.assertRaises(arxiver.ConfigError):
+            cfg(days=32)
+        # Switched off, or Org only: no such page, and nothing leads to it.
+        off = cfg(days=0)
+        self.assertFalse(off.week_page)
+        self.assertIsNone(arxiver.write_week(off, self.state))
+        self.assertNotIn("week.html", arxiver.build_index(off, self.state))
+        self.raw["digest"]["format"] = "org"
+        self.assertFalse(arxiver.Config(self.raw).week_page)
+        self.raw["digest"]["format"] = "both"
+        self.assertTrue(arxiver.Config(self.raw).week_page)
+
+    def test_digests_from_before_the_data_was_kept(self):
+        self.three_digests()
+        # The page takes what the search list has of such a digest, and
+        # finds the watched author again.
+        (self.data / "arXiver_20261229.json").unlink()
+        page = self.week()
+        self.assertEqual(self.titles(page, "Top picks"),
+                         ["Paper 4", "Paper 2", "Paper 5"])
+        self.assertEqual(self.titles(page, "Authors you follow"),
+                         ["Paper 4", "Paper 6"])
+        self.assertIn("This paper discusses thing 5.", page)
+        self.assertNotIn("Abstract 5", page)
+        self.assertIn("Abstract 2", page)
+        self.assertIn("5 papers from 2 digests", page)
+        # A digest that somebody deleted is gone from this page too.
+        (self.pages / "arXiver_20261226.html").unlink()
+        self.assertNotIn("Paper 3", self.week())
+
+    def test_changed_sections(self):
+        self.three_digests()
+        # A renamed section is still the same section.
+        for category in self.raw["category"]:
+            if category["name"] == "UNRELATED":
+                category["heading"] = "The rest"
+        self.assertEqual(
+            self.titles(self.week(cfg=arxiver.Config(self.raw)), "The rest"),
+            ["Paper 5", "Paper 3"])
+        # A section that the settings no longer have keeps its papers,
+        # under its old title, folded, after the others; they are no
+        # longer picked.
+        self.raw["category"] = [c for c in self.raw["category"]
+                                if c["name"] != "TRAPPED-IONS"]
+        page = self.week(cfg=arxiver.Config(self.raw))
+        self.assertEqual(self.titles(page, "Trapped-ion papers"),
+                         ["Paper 4", "Paper 2"])
+        self.assertLess(page.index("<h2>The rest</h2>"),
+                        page.index("<h2>Trapped-ion papers</h2>"))
+        self.assertRegex(page, r'<details class="section" id="s\d">\n'
+                               "<summary><h2>Trapped-ion papers</h2>")
+        self.assertEqual(self.titles(page, "Top picks"), ["Paper 5"])
+
+    def test_old_data_is_dropped(self):
+        self.digest(utc(2026, 11, 20, 9), [self.paper(1, "UNRELATED", 2)])
+        self.assertTrue((self.data / "arXiver_20261120.json").exists())
+        self.digest(utc(2026, 12, 29, 9), [self.paper(2, "UNRELATED", 2)])
+        self.assertEqual([path.name for path in self.data.iterdir()],
+                         ["arXiver_20261229.json"])
+        # The digests themselves stay.
+        self.assertTrue((self.pages / "arXiver_20261120.html").exists())
+
+    def test_a_change_of_theme_reaches_it(self):
+        self.digest(utc(2026, 12, 29, 9), [self.paper(2, "UNRELATED", 2)])
+        self.raw["digest"]["theme"] = "pink"
+        with mock.patch.object(arxiver, "_load_state", lambda: self.state):
+            arxiver.apply_theme(arxiver.Config(self.raw))
+        self.assertIn(arxiver.theme_css("pink"), (
+            self.pages / "week.html").read_text(encoding="utf-8"))
+
+    def test_a_run_writes_it_and_opens_it(self):
+        """A whole run, with arXiv and the AI model played by the test."""
+        papers = [self.paper(2), self.paper(3)]
+        seen, opened, logged = [set(), set()], [], []
+
+        def remember(topics, watched):
+            seen[:] = [set(topics), set(watched)]
+
+        patch = mock.patch.multiple(
+            arxiver,
+            CACHE_PATH=self.data.parent / "analysis_cache.json",
+            wait_for_network=lambda seconds: True,
+            claude_code_problem=lambda cfg: None,
+            fetch_api_query=lambda cfg, query: (
+                [] if "au:" in query else [dict(p) for p in papers]),
+            fetch_rss_latest=lambda cfg: [dict(p) for p in papers],
+            classify_all=lambda cfg, key, cache, new: {
+                p["arxiv_id"]: "UNRELATED\nScore: 8\nA summary."
+                for p in new},
+            load_seen=lambda: (set(seen[0]), set(seen[1])),
+            save_seen=remember, _notify=lambda *a: None,
+            _open_path=opened.append, log=logged.append)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def run(cfg=None, scheduled=False):
+            return arxiver.run(cfg or self.cfg, arxiver.argparse.Namespace(
+                scheduled=scheduled, dry_run=False, since=None,
+                no_delay=True), self.state, scheduled)
+
+        week = self.pages / "week.html"
+        self.assertEqual(run(), arxiver.EX_OK)
+        self.assertEqual(opened, [week])
+        page = week.read_text(encoding="utf-8")
+        self.assertIn("2 papers from 1 digest", page)
+        self.assertIn("A summary.", page)
+        self.assertEqual(len(list(self.data.iterdir())), 1)
+        # Nothing new the next time: the page is written again all the
+        # same, since the days it covers have moved on; nothing opens.
+        week.unlink()
+        self.assertEqual(run(), arxiver.EX_OK)
+        self.assertIn("Nothing new since the last run.", logged)
+        self.assertIn("2 papers from 1 digest",
+                      week.read_text(encoding="utf-8"))
+        self.assertEqual(opened, [week])
+        # A run that the schedule starts opens nothing, as before.
+        papers.append(self.paper(4))
+        self.assertEqual(run(scheduled=True), arxiver.EX_OK)
+        self.assertEqual(opened, [week])
+        self.assertIn("3 papers from 2 digests",
+                      week.read_text(encoding="utf-8"))
+        # With the page switched off, a run opens its own digest.
+        papers.append(self.paper(5))
+        self.raw["week"] = {"days": 0}
+        self.assertEqual(run(arxiver.Config(self.raw)), arxiver.EX_OK)
+        self.assertEqual(len(opened), 2)
+        self.assertRegex(opened[1].name, r"^arXiver_\d{8}(_\d)?\.html$")
+
+    def test_opening_it(self):
+        opened = []
+        with mock.patch.multiple(
+                arxiver, _open_path=opened.append,
+                _load_state=lambda: self.state,
+                load_config=lambda: self.cfg), \
+                mock.patch("builtins.print"):
+            self.assertEqual(arxiver.main(["week"]), arxiver.EX_FAILED)
+            self.digest(utc(2026, 12, 29, 9),
+                        [self.paper(2, "UNRELATED", 2)])
+            (self.pages / "week.html").unlink()
+            self.assertEqual(arxiver.main(["week"]), arxiver.EX_OK)
+            self.assertEqual(opened, [self.pages / "week.html"])
+            self.assertIn("Paper 2", opened[0].read_text(encoding="utf-8"))
+            self.raw["week"] = {"days": 0}
+            self.assertEqual(arxiver.open_week(arxiver.Config(self.raw)),
+                             arxiver.EX_FAILED)
+            self.assertEqual(len(opened), 1)
+
+
 class SchedulerFiles(unittest.TestCase):
     COMMAND = ["/home/a b/.local/bin/uv", "run", "--script",
                "/home/a b/My $Docs 100%/arxiver.py", "run", "--scheduled"]

@@ -2,7 +2,9 @@
 
 arXiver reads the new papers on arXiv, asks an AI model (from OpenAI or
 Anthropic, your choice) to sort each one into categories you define, and writes a digest you open in your web browser.
-It can also watch for new papers by people you name.
+It can also watch for new papers by people you name. Left to fetch by
+itself every weekday, it keeps one page up to date that shows the last
+seven days' papers together, the best first.
 
 Everything stays in this folder. Put the folder wherever you like and rename
 it if you wish.
@@ -77,7 +79,8 @@ Start arXiver the same way each time. The menu shows when it last ran:
 
 | Key | What it does |
 |---|---|
-| Enter | Fetch new papers now, then open the digest in your browser |
+| Enter | Fetch new papers now, then open the last 7 days' page in your browser |
+| `w` | Open the last 7 days' papers, together on one page |
 | `k` | Enter or change the API key (or check the Claude Code sign-in) |
 | `p` | Choose again between Claude sign-in, Claude API key and OpenAI API key |
 | `t` | Change the authors to watch, the topics and the arXiv categories |
@@ -96,7 +99,9 @@ through Claude Code); to start smaller, lower `first_run_days` in
 
 **Fetching automatically.** Press `s` and choose how often arXiver should
 build a digest by itself: every weekday, once a week, every two weeks or
-once a month. (The first start asks this too.) It fetches shortly after the
+once a month. (The first start asks this too.) Every weekday suits most
+people: each fetch is then small, and the page of the last 7 days (below)
+has yesterday's papers every morning. It fetches shortly after the
 hour set in the settings (06:00 UTC unless you change it) on the day a
 digest is due, or as soon as your computer is next on. A digest holds
 everything since the one before, so a monthly one is long: about 2500
@@ -107,6 +112,21 @@ Documents, Desktop and Downloads if you use this, because macOS restricts
 background programs there.
 
 Digests are saved in `summaries/`; `summaries/index.html` lists them all.
+
+**The last 7 days on one page.** `summaries/week.html` puts the digests of
+the last seven days together, so that you need not open each day's digest:
+one set of **Top picks** for the whole week, then every section with its
+papers from all those days, the best-scored first. Each paper says which
+digest it came in, and those of the latest digest are marked **New**. The
+buttons under the search box show one day's papers only. arXiver writes
+this page again after every fetch, so with the automatic fetch on it is
+always up to date: bookmark it in your browser, or press `w` in the menu.
+It is also the page that opens after a fetch you start yourself. If arXiver
+has not fetched for some days, the page says so at its top.
+`[week]` in `config.toml` sets how many days the page covers and how many
+top picks it has; `days = 0` switches it off, and a fetch then opens its
+own digest. Digests made before arXiver had this page are included, without
+their abstracts. With `format = "org"` there is no such page.
 
 **Reading a digest.** Every paper has a score from 1 to 10: the model's
 estimate of how much you would want to read it. A digest opens with **Top
@@ -154,6 +174,8 @@ ones you are most likely to change:
 - **`[digest] title`**: the title at the top of each digest.
 - **`[digest] theme`**: the colours of the digests (`a` in the menu sets
   this too).
+- **`[week] days`** and **`top_picks`**: how many days the page of the last
+  days covers (0 switches it off), and how many top picks it has.
 - **`[digest] top_picks`** and **`top_picks_min_score`**: how many papers
   the Top picks section may hold (0 leaves it out), and the score a paper
   needs to get in.
@@ -244,7 +266,8 @@ the difference between a provider's largest and smallest model is large.
   along when you ask for help; it never contains your API key.
 
 To start completely fresh, delete the `data` folder. Your digests in
-`summaries` are kept, but the next run counts as a first run.
+`summaries` are kept, but the next run counts as a first run, and the page
+of the last 7 days starts again from that run.
 
 ## For the command line
 
@@ -253,6 +276,7 @@ arxiver.py                      menu
 arxiver.py run                  fetch whatever is new
 arxiver.py run --dry-run        fetch and count only: no AI calls, no files
 arxiver.py run --since DATE     report everything submitted since YYYY-MM-DD
+arxiver.py week                 open the page of the last 7 days
 arxiver.py setup                enter or change the API key
 arxiver.py schedule on|off|status
 ```

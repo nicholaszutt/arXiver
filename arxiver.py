@@ -9,8 +9,9 @@
 """arXiver: a digest of new arXiv papers, sorted into your own categories.
 
 Everything lives in the folder that holds this file, wherever that is:
-config.toml (your settings), summaries/ (the digests) and data/ (state, cache
-and log).  All dates and times are UTC.
+config.toml (your settings), summaries/ (the digests, and week.html, which
+puts the last days' digests together) and data/ (state, cache and log).
+All dates and times are UTC.
 
 How a run decides what to fetch
 -------------------------------
@@ -37,6 +38,7 @@ Usage
     arxiver.py run                  fetch whatever is new since the last run
     arxiver.py run --dry-run        fetch and count only: no AI calls, no files
     arxiver.py run --since DATE     report everything submitted since DATE
+    arxiver.py week                 open the page of the last days' papers
     arxiver.py setup                enter or change the API key
     arxiver.py schedule on|off|status
 """
@@ -72,7 +74,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, urlopen
 
 APP = "arXiver"
-VERSION = "1.0"
+VERSION = "1.1"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -83,6 +85,11 @@ SEEN_PATH = DATA_DIR / "seen.json"
 SEARCH_INDEX_PATH = DATA_DIR / "search_index.json"
 SEARCH_DATA_NAME = "search-data.js"  # in summaries/, read by index.html
 THEME_FILE_NAME = "theme.css"  # in summaries/, linked from every page
+WEEK_FILE_NAME = "week.html"  # in summaries/: the last days' papers together
+# What each digest holds, kept as data: the page of the last days is put
+# together from it.  Kept a little longer than that page can look back.
+DIGEST_DATA_DIR = DATA_DIR / "digests"
+DIGEST_DATA_KEEP_DAYS = 35
 SEARCH_KEEP_DIGESTS = 500
 CACHE_PATH = DATA_DIR / "analysis_cache.json"
 LOG_PATH = DATA_DIR / "arxiver.log"
@@ -254,6 +261,7 @@ _DEFAULTS = {
     "digest": {"title": "arXiv digest", "format": "html", "theme": "auto",
                "open_in_browser": "manual", "top_picks": 5,
                "top_picks_min_score": 7},
+    "week": {"days": 7, "top_picks": 10},
     "ai": {"provider": "claude_code", "parallel_requests": 4},
     "openai": {"model": "gpt-6-luna",
                "base_url": "https://api.openai.com/v1"},
@@ -341,6 +349,14 @@ class Config:
         self.top_picks = number("digest", "top_picks", 0, 50)
         self.top_picks_min_score = number("digest", "top_picks_min_score",
                                           1, 10)
+
+        self.week_days = number("week", "days", 0, 31)
+        self.week_top_picks = number("week", "top_picks", 0, 50)
+        # The page of the last days is a web page: there is none where
+        # only Org is written.
+        self.week_page = bool(self.week_days) and self.format != "org"
+        self.week_label = ("The last day" if self.week_days == 1
+                           else f"The last {self.week_days} days")
 
         self.provider = (value("ai", "provider").strip().lower()
                          .replace("-", "_"))
@@ -1805,6 +1821,7 @@ def apply_theme(cfg, state=None, index=True):
         if index and (SUMMARY_DIR / "index.html").is_file():
             _atomic_write(SUMMARY_DIR / "index.html",
                           build_index(cfg, state), mode=0o644)
+            write_week(cfg, state)
     except (OSError, UnicodeError) as error:
         log(f"Could not save the digests' colours in {SUMMARY_DIR}: "
             f"{error}")
@@ -1872,6 +1889,14 @@ details.abstract > summary { cursor: pointer; color: var(--muted);
   font-size: .86rem; }
 details.abstract p { font-size: .92rem; border-left: 2px solid var(--line);
   padding-left: .8rem; }
+.days { display: flex; flex-wrap: wrap; align-items: center;
+  margin-top: .9rem; }
+.days .button b { margin-left: .35rem; }
+.days .button.on, .days .button.on:hover { color: var(--bg);
+  background: var(--accent); }
+.new { display: inline-block; margin-right: .45rem; padding: 0 .4rem;
+  border: 1px solid var(--mark); border-radius: 4px; color: var(--mark);
+  font-size: .72rem; font-weight: 600; vertical-align: .12em; }
 ul.digests { list-style: none; padding: 0; }
 ul.digests li { padding: .55rem 0; border-bottom: 1px solid var(--line); }
 ul.digests span { color: var(--muted); font-size: .9rem; margin-left: .6rem; }
@@ -1910,13 +1935,25 @@ def _page(title, body, theme, script=""):
             + "</body>\n</html>\n")
 
 
-def _paper_html(paper, watched_name=None, section=None, high_score=10):
+def _paper_html(paper, watched_name=None, section=None, high_score=10,
+                digest=None, new=False):
+    """One paper's box.  On the page of the last days, DIGEST is (file
+    name, when it was made) of the digest the paper came in, and NEW says
+    that this is the latest one."""
     authors = paper["authors"]
     shown = ", ".join(authors[:12])
     if len(authors) > 12:
         shown += f" and {len(authors) - 12} more"
     url = paper["url"]
-    out = ['<article class="paper">']
+    came_in = ""
+    if digest:
+        file_name, made = digest
+        out = [f'<article class="paper" data-day="{made:%Y%m%d}">']
+        came_in = f"digest of {made:%a %d %b}"
+        if file_name.endswith(".html"):
+            came_in = f'<a href="{_h(file_name)}">{came_in}</a>'
+    else:
+        out = ['<article class="paper">']
     if watched_name:
         out.append(f'<p><span class="badge">{_h(watched_name)}</span></p>')
     score = _paper_score(paper)
@@ -1925,7 +1962,9 @@ def _paper_html(paper, watched_name=None, section=None, high_score=10):
         chip = (f'<span class="score{" high" if score >= high_score else ""}'
                 f'" title="How much this is worth your time, from 1 to 10">'
                 f'Relevance {score}/10</span>')
-    out.append(f'<h3>{chip}<a href="{_h(url)}">{_h(paper["title"])}</a></h3>')
+    marker = '<span class="new">New</span>' if new else ""
+    out.append(f'<h3>{chip}{marker}<a href="{_h(url)}">{_h(paper["title"])}'
+               "</a></h3>")
     out.append(f'<p class="meta">{_h(shown or "Unknown authors")}</p>')
     summary = _analysis_body(paper)
     if summary:
@@ -1939,8 +1978,10 @@ def _paper_html(paper, watched_name=None, section=None, high_score=10):
         f'<p class="links"><a href="{_h(url)}">Abstract</a> &middot; '
         f'<a href="{_h(url.replace("/abs/", "/pdf/"))}">PDF</a> &middot; '
         f'<a href="{_h(url.replace("/abs/", "/html/"))}">HTML</a> &middot; '
-        f'arXiv:{_h(paper["arxiv_id"])} &middot; {paper["date"]:%Y-%m-%d}'
-        + (f" &middot; {_h(section)}" if section else "") + "</p>")
+        f'arXiv:{_h(paper["arxiv_id"])}'
+        + (f' &middot; {paper["date"]:%Y-%m-%d}' if paper["date"] else "")
+        + (f" &middot; {_h(section)}" if section else "")
+        + (f" &middot; {came_in}" if came_in else "") + "</p>")
     out.append("</article>")
     return "\n".join(out)
 
@@ -1997,7 +2038,9 @@ def build_html(cfg, digest):
         out.append(_section_html(cfg, f"s{i}", heading, papers, collapsed,
                                  watched))
     out.append(f'<footer>Made by {APP} with {_h(cfg.model)}. '
-               '<a href="index.html">All digests, and search</a></footer>')
+               + (f'<a href="{WEEK_FILE_NAME}">{cfg.week_label} together'
+                  '</a> &middot; ' if cfg.week_page else "")
+               + '<a href="index.html">All digests, and search</a></footer>')
     return _page(f"{cfg.title} - {digest['now']:%Y-%m-%d}", "\n".join(out),
                  cfg.theme)
 
@@ -2015,7 +2058,10 @@ def build_index(cfg, state):
         rows.append(f'<li><a href="{_h(item["file"])}">{_h(label)}</a>'
                     f"<span>{_h(detail)}</span></li>")
     body = (f"<header><h1>{_h(cfg.title)}</h1><p>All digests, newest "
-            "first.</p></header>\n"
+            "first.</p>"
+            + (f'<p><a class="button" href="{WEEK_FILE_NAME}">'
+               f"{cfg.week_label} on one page</a></p>"
+               if cfg.week_page else "") + "</header>\n"
             '<input class="search" id="q" type="search" autocomplete="off" '
             'placeholder="Search every digest: words from a title, an '
             'author, a summary or a section">\n'
@@ -2255,6 +2301,338 @@ def build_org(cfg, digest):
     return "".join(out)
 
 
+# --------------------------------------------------------------------------
+# Output: the last days' papers on one page (summaries/week.html)
+#
+# A digest holds what one run found.  This page puts the digests of the
+# last [week] days together: one set of top picks, each section with its
+# papers from all those days, the best-scored first.  Every run writes it
+# again, so it is the one page to keep open or bookmark.  It is made from
+# the papers that write_digest keeps as data beside the state.
+# --------------------------------------------------------------------------
+
+
+def _digest_data_path(file_name):
+    return DIGEST_DATA_DIR / (Path(str(file_name)).stem + ".json")
+
+
+def save_digest_data(cfg, state, digest, file_name):
+    """Keep the papers of DIGEST as data, and drop the data of digests
+    too old for the page of the last days."""
+    papers, listed = [], {}
+
+    def keep(paper, section, heading):
+        key = _paper_key(paper["arxiv_id"])
+        if key not in listed:
+            listed[key] = {
+                "arxiv_id": paper["arxiv_id"], "title": paper["title"],
+                "authors": list(paper["authors"]),
+                "date": paper["date"].isoformat() if paper["date"] else "",
+                "url": paper["url"], "abstract": paper["abstract"],
+                "analysis": paper.get("analysis") or "",
+                # The [[category]] it was sorted into, by name and by the
+                # title its section had: "" and "Unclassified" if the
+                # analysis failed, "" and "" for a watched author's paper
+                # from outside the arXiv categories that are read.
+                "section": section, "heading": heading, "watched_name": ""}
+            papers.append(listed[key])
+        return listed[key]
+
+    for category in cfg.categories:
+        for paper in digest["buckets"][category["name"]]:
+            keep(paper, category["name"], category["heading"])
+    for paper in digest["unclassified"]:
+        keep(paper, "", "Unclassified")
+    for paper in digest["watched"]:
+        keep(paper, "", "")["watched_name"] = paper.get("watched_name") or ""
+    _atomic_json_write(_digest_data_path(file_name), {
+        "file": file_name, "date": digest["now"].isoformat(),
+        "warnings": list(digest["warnings"]), "papers": papers})
+
+    oldest = digest["now"] - timedelta(days=DIGEST_DATA_KEEP_DAYS)
+    wanted = {Path(str(item.get("file", ""))).stem
+              for item in state.get("digests", [])
+              if isinstance(item, dict)
+              and (_parse_utc(item.get("date")) or oldest) >= oldest}
+    for path in DIGEST_DATA_DIR.glob("*.json"):
+        if path.stem not in wanted:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _stored_papers(cfg, file_name, search_list):
+    """(papers, warnings) of the digest FILE_NAME, from the data kept with
+    it.  A digest from before that data was kept is read from the list
+    that the search uses (SEARCH_LIST() gives it), which knows less: no
+    abstract, no date, and not which author was the watched one, which is
+    worked out again here."""
+    data = _load_json(_digest_data_path(file_name), None)
+    papers = []
+    if isinstance(data, dict) and isinstance(data.get("papers"), list):
+        for record in data["papers"]:
+            if not isinstance(record, dict) or not record.get("arxiv_id"):
+                continue
+            arxiv_id = str(record["arxiv_id"])
+            papers.append({
+                "arxiv_id": arxiv_id,
+                "title": str(record.get("title") or ""),
+                "authors": [str(a) for a in record.get("authors") or []],
+                "date": _parse_utc(record.get("date")),
+                "url": str(record.get("url") or _abs_url(arxiv_id)),
+                "abstract": str(record.get("abstract") or ""),
+                "analysis": str(record.get("analysis") or ""),
+                "section": str(record.get("section") or ""),
+                "heading": str(record.get("heading") or ""),
+                "watched_name": str(record.get("watched_name") or "")})
+        warnings = data.get("warnings")
+        return papers, [str(w) for w in warnings] if isinstance(
+            warnings, list) else []
+    for entry in search_list():
+        if not isinstance(entry, dict) or entry.get("file") != file_name:
+            continue
+        for row in entry.get("papers") or []:
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            arxiv_id, title, authors, summary, heading, score = (
+                str(field) for field in row[:6])
+            paper = {
+                "arxiv_id": arxiv_id, "title": title,
+                "authors": [name.strip() for name in authors.split(",")
+                            if name.strip()],
+                "date": None, "url": _abs_url(arxiv_id), "abstract": "",
+                "analysis": (f"{heading}\n"
+                             + (f"Score: {score}\n" if score != "0" else "")
+                             + summary),
+                "section": "", "heading": heading}
+            paper["watched_name"] = _matching_author(cfg, paper) or ""
+            if heading == cfg.watched_heading:
+                paper["heading"], paper["analysis"] = "", ""
+            papers.append(paper)
+    return papers, []
+
+
+def week_digests(cfg, state, now):
+    """The digests made in the [week] days before NOW, the newest first,
+    each as {"file", "when", "papers", "warnings"}."""
+    start = now - timedelta(days=cfg.week_days)
+    cache = []
+
+    def search_list():
+        if not cache:
+            found = _load_json(SEARCH_INDEX_PATH, [])
+            cache.append(found if isinstance(found, list) else [])
+        return cache[0]
+
+    digests = []
+    for item in state.get("digests", []):
+        if not isinstance(item, dict):
+            continue
+        name = Path(str(item.get("file", ""))).name
+        when = _parse_utc(item.get("date"))
+        # A digest that somebody deleted is left out here as well.
+        if (not name or when is None or when < start
+                or not (SUMMARY_DIR / name).exists()):
+            continue
+        papers, warnings = _stored_papers(cfg, name, search_list)
+        digests.append({"file": name, "when": when, "papers": papers,
+                        "warnings": warnings})
+    digests.sort(key=lambda digest: digest["when"], reverse=True)
+    return digests
+
+
+def week_sections(cfg, digests):
+    """The papers of DIGESTS (newest first) as the sections of one page:
+    (sections, papers per day, number of papers).  A section is (heading,
+    entries, starts folded, is the watched authors'), and an entry is
+    (paper, digest, heading of the paper's own section or None).  Within
+    a section the best-scored papers come first and, of equals, the
+    newest.  A paper that two digests list is taken from the newer."""
+    by_name = {category["name"]: [] for category in cfg.categories}
+    names = {_norm_label(name): name for name in by_name}
+    headings = {category["heading"]: category["name"]
+                for category in cfg.categories}
+    others, unclassified, watched, per_day, listed = {}, [], [], {}, set()
+    for digest in digests:
+        for paper in digest["papers"]:
+            key = _paper_key(paper["arxiv_id"])
+            if key in listed:
+                continue
+            listed.add(key)
+            day = f"{digest['when']:%Y%m%d}"
+            per_day[day] = per_day.get(day, 0) + 1
+            entry = (paper, digest, None)
+            if paper["watched_name"]:
+                watched.append(entry)
+            name = (names.get(_norm_label(paper["section"]))
+                    or headings.get(paper["heading"]))
+            if name:
+                by_name[name].append(entry)
+            elif paper["heading"] == "Unclassified":
+                unclassified.append(entry)
+            elif paper["heading"]:
+                # Sorted into a section that the settings no longer have.
+                others.setdefault(paper["heading"], []).append(entry)
+
+    def best_first(entries):
+        return sorted(entries,
+                      key=lambda entry: -(_paper_score(entry[0]) or 0))
+
+    sections = []
+    if cfg.week_top_picks:
+        picks = [(paper, digest, category["heading"])
+                 for category in cfg.categories
+                 for paper, digest, _ in by_name[category["name"]]
+                 if (_paper_score(paper) or 0) >= cfg.top_picks_min_score]
+        # Of equal scores the newest first, whatever their sections.
+        picks.sort(key=lambda entry: (-_paper_score(entry[0]),
+                                      -entry[1]["when"].timestamp()))
+        if picks:
+            sections.append(("Top picks", picks[:cfg.week_top_picks], False,
+                             False))
+    for index, category in enumerate(cfg.categories + [None]):
+        if cfg.watched_authors and index == cfg.watched_index:
+            sections.append((cfg.watched_heading, watched, False, True))
+        if category:
+            sections.append((category["heading"],
+                             best_first(by_name[category["name"]]),
+                             category["collapsed"], False))
+    if watched and not cfg.watched_authors:
+        sections.append((cfg.watched_heading, watched, False, True))
+    for heading, entries in others.items():
+        sections.append((heading, best_first(entries), True, False))
+    if unclassified:
+        sections.append(("Unclassified (the analysis failed)", unclassified,
+                         False, False))
+    return sections, per_day, len(listed)
+
+
+# On the page of the last days: the buttons that show one day's papers
+# only, with the counts to match, and a note if the page is old.  Without
+# the script the page shows everything, which is the whole week.
+_WEEK_SCRIPT = """
+(function () {
+  var buttons = document.querySelectorAll('#days button');
+  var sections = document.querySelectorAll('details.section');
+  function show(day) {
+    var s, p, papers, shown, hide, part;
+    for (s = 0; s < sections.length; s++) {
+      papers = sections[s].querySelectorAll('article.paper');
+      shown = 0;
+      for (p = 0; p < papers.length; p++) {
+        hide = day !== '' && papers[p].getAttribute('data-day') !== day;
+        papers[p].hidden = hide;
+        if (!hide) { shown++; }
+      }
+      sections[s].querySelector('.count').textContent = shown;
+      part = sections[s].querySelector('.empty');
+      if (part) { part.hidden = shown > 0; }
+      part = document.querySelector(
+        'nav a[href="#' + sections[s].id + '"] b');
+      if (part) { part.textContent = shown; }
+    }
+    for (s = 0; s < buttons.length; s++) {
+      hide = buttons[s].getAttribute('data-day') === day;
+      buttons[s].classList.toggle('on', hide);
+      buttons[s].setAttribute('aria-pressed', hide ? 'true' : 'false');
+    }
+  }
+  function choose() { show(this.getAttribute('data-day')); }
+  for (var b = 0; b < buttons.length; b++) {
+    buttons[b].addEventListener('click', choose);
+  }
+  var note = document.getElementById('stale');
+  var made = Date.parse(
+    document.querySelector('header').getAttribute('data-updated'));
+  var days = Math.floor((Date.now() - made) / 86400000);
+  if (note && days >= %d) {
+    note.textContent = 'This page was last updated ' + days +
+      ' days ago. Start %s to fetch what is new.';
+    note.hidden = false;
+  }
+})();
+""" % (4, APP)  # a weekend and a holiday may pass without a new digest
+
+
+def build_week(cfg, state, now):
+    digests = week_digests(cfg, state, now)
+    sections, per_day, total = week_sections(cfg, digests)
+    newest = digests[0] if len(digests) > 1 else None
+    start = now - timedelta(days=cfg.week_days)
+    out = [f'<header data-updated="{now.isoformat()}">',
+           f"<h1>{_h(cfg.title)}</h1>",
+           f"<p>{cfg.week_label}, {start:%d %B} to {now:%d %B %Y} &middot; "
+           f"updated {now:%A %d %B %Y}, {now:%H:%M} UTC"
+           + (f" &middot; {_h(cfg.name)}" if cfg.name else "") + "</p>"]
+    if digests:
+        out.append(
+            f"<p>{total} paper{'' if total == 1 else 's'} from "
+            f"{len(digests)} digest{'' if len(digests) == 1 else 's'}, the "
+            "best-scored first."
+            + (' <span class="new">New</span>marks those of the latest '
+               "digest." if newest else "") + "</p>")
+        out += [f'<p class="warning">{digests[0]["when"]:%a %d %b}: '
+                f"{_h(warning)}</p>" for warning in digests[0]["warnings"]]
+    else:
+        out.append(f'<p class="warning">No digest was made in '
+                   f"{cfg.week_label.lower()}. Start {APP} and press Enter "
+                   "to fetch what is new.</p>")
+    out.append('<p class="warning" id="stale" hidden></p>')
+    out.append(_SEARCH_FORM)
+    if len(per_day) > 1:
+        out.append(
+            '<div class="days" id="days"><button class="button small on" '
+            'type="button" data-day="" aria-pressed="true">All '
+            f"{len(per_day)} days<b>{total}</b></button>"
+            + "".join(
+                '<button class="button small" type="button" '
+                f'data-day="{day}" aria-pressed="false">'
+                f"{datetime.datetime.strptime(day, '%Y%m%d'):%a %d %b}"
+                f"<b>{per_day[day]}</b></button>"
+                for day in sorted(per_day, reverse=True)) + "</div>")
+    out.append("</header>")
+    out.append("<nav>" + "".join(
+        f'<a href="#s{i}">{_h(heading)}<b>{len(entries)}</b></a>'
+        for i, (heading, entries, _, _) in enumerate(sections, 1)) + "</nav>")
+    for i, (heading, entries, collapsed, watched) in enumerate(sections, 1):
+        out.append(f'<details class="section" id="s{i}"'
+                   f'{"" if collapsed else " open"}>')
+        out.append(f"<summary><h2>{_h(heading)}</h2>"
+                   f'<span class="count">{len(entries)}</span></summary>')
+        out.append(f'<p class="empty"{" hidden" if entries else ""}>'
+                   "Nothing here.</p>")
+        for paper, digest, own_heading in entries:
+            out.append(_paper_html(
+                paper, paper["watched_name"] if watched else None,
+                own_heading, cfg.top_picks_min_score,
+                digest=(digest["file"], digest["when"]),
+                new=digest is newest))
+        out.append("</details>")
+    out.append(f"<footer>Made by {APP}. "
+               '<a href="index.html">All digests, and search</a></footer>')
+    return _page(f"{cfg.title} - {cfg.week_label.lower()}", "\n".join(out),
+                 cfg.theme, _WEEK_SCRIPT)
+
+
+def write_week(cfg, state=None, now=None):
+    """Write the page of the last days again.  Returns its path, or None
+    if there is no such page: it is switched off, or there are no digests
+    yet.  The digests are what a run is for and this page is made from
+    them, so a failure here is reported and no more."""
+    if not cfg.week_page or not SUMMARY_DIR.is_dir():
+        return None
+    path = SUMMARY_DIR / WEEK_FILE_NAME
+    try:
+        _atomic_write(path, build_week(
+            cfg, _load_state() if state is None else state,
+            now or _utc_now()), mode=0o644)
+    except OSError as error:
+        log(f"Could not write {path}: {error}")
+        return None
+    return path
+
+
 def _digest_stem(now):
     """summaries/arXiver_YYYYMMDD, or _2, _3... if that day has one.
 
@@ -2294,6 +2672,12 @@ def write_digest(cfg, state, digest):
     apply_theme(cfg, state, index=False)  # the index is written next
     _atomic_write(SUMMARY_DIR / "index.html", build_index(cfg, state),
                   mode=0o644)
+    try:
+        save_digest_data(cfg, state, digest, written[0].name)
+    except OSError as error:
+        log(f"Could not keep the digest's papers in {DIGEST_DATA_DIR}: "
+            f"{error}")
+    write_week(cfg, state, digest["now"])
     return written
 
 
@@ -2559,6 +2943,7 @@ def run(cfg, args, state, scheduled):
 
     if not new_papers and not watched_papers:
         log("Nothing new since the last run.")
+        write_week(cfg, state, now)  # a day has passed all the same
         if complete:
             remember([], [])
             state["last_success"] = now.isoformat()
@@ -2631,10 +3016,16 @@ def run(cfg, args, state, scheduled):
             f"{len(new_papers)} new papers, "
             f"{len(buckets[first['name']])} under {first['heading']}.",
             scheduled)
-    html_file = next((p for p in written if p.suffix == ".html"), None)
-    if html_file and (cfg.open_in_browser == "always" or
-                      (cfg.open_in_browser == "manual" and not scheduled)):
-        _open_path(html_file)
+    # The page to open: the last days together, which marks what this
+    # digest added, or else the digest itself.
+    page = next((p for p in written if p.suffix == ".html"), None)
+    week = SUMMARY_DIR / WEEK_FILE_NAME
+    if page and cfg.week_page and week.is_file():
+        page = week
+        log(f"{cfg.week_label} together: {week}")
+    if page and (cfg.open_in_browser == "always" or
+                 (cfg.open_in_browser == "manual" and not scheduled)):
+        _open_path(page)
 
     if complete:
         state["last_success"] = now.isoformat()
@@ -3121,6 +3512,10 @@ def ask_schedule(cfg):
     print("A digest holds everything since the one before: about 100 "
           "papers a day\nin quant-ph, so some 2500 in a month, each "
           "sorted by the AI model.")
+    if cfg.week_page:
+        print(f"Whichever you choose, one page shows "
+              f"{cfg.week_label.lower()}' papers together (w in\nthe "
+              "menu). With 1 it has yesterday's papers each morning.")
     now = cfg.schedule_label if scheduled else "no"
     while True:
         try:
@@ -3537,6 +3932,9 @@ def menu():
                   "turned on.\n  Turn it off and on again to repair it.")
         print()
         print("  Enter  Fetch new papers now")
+        if cfg and cfg.week_page:
+            print(f"  w      Open {cfg.week_label.lower()}' papers, "
+                  "together on one page")
         if cfg and not cfg.needs_key:
             print("  k      Check the Claude Code sign-in")
         else:
@@ -3580,6 +3978,8 @@ def menu():
             ask_schedule(cfg)
         elif choice == "a":
             ask_theme(cfg)
+        elif choice == "w":
+            open_week(cfg)
         else:
             print("Press Enter, or type one of the letters above.")
 
@@ -3587,6 +3987,20 @@ def menu():
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
+
+
+def open_week(cfg):
+    """Write the page of the last days again and open it."""
+    if not cfg.week_page:
+        print("That page is switched off: see [week] days and [digest] "
+              "format in config.toml.")
+        return EX_FAILED
+    path = write_week(cfg)
+    if path is None:
+        print("There are no digests yet.")
+        return EX_FAILED
+    _open_path(path)
+    return EX_OK
 
 
 def _date_argument(text):
@@ -3614,6 +4028,8 @@ def main(argv=None):
     run_parser.add_argument("--no-delay", action="store_true",
                             help=argparse.SUPPRESS)
     commands.add_parser("setup", help="enter or change the API key")
+    commands.add_parser(
+        "week", help="open the page with the last days' papers together")
     schedule_parser = commands.add_parser(
         "schedule", help="turn the automatic fetch on or off")
     schedule_parser.add_argument("action", choices=("on", "off", "status"))
@@ -3640,6 +4056,8 @@ def main(argv=None):
         return EX_CONFIG
     if command == "setup":
         return EX_OK if setup_key(cfg) else EX_FAILED
+    if command == "week":
+        return open_week(cfg)
     return cmd_run(cfg, args)
 
 
