@@ -4040,7 +4040,7 @@ def menu():
               f"{'off' if scheduled else 'on'}")
         print("  a      Appearance: choose the colours of the digests")
         print("  c      Open the settings file (config.toml)")
-        print("  d      Open the list of digests")
+        print("  d      Open the list of weeks and digests")
         print("  q      Quit")
         try:
             choice = input("> ").strip().lower()

@@ -44,7 +44,7 @@ You need three things:
    `3`; if you chose a key, paste it and press Enter), then whose papers to
    watch for, which topics to sort by, which arXiv categories to read, and
    whether arXiver should also fetch by itself every weekday.
-   Pressing Enter at any of these keeps what is shown.
+   Pressing Enter at any of these takes what is shown.
 
 ### Mac
 
@@ -57,7 +57,7 @@ You need three things:
    `3`; if you chose a key, paste it and press Return), then whose papers to
    watch for, which topics to sort by, which arXiv categories to read, and
    whether arXiver should also fetch by itself every weekday.
-   Pressing Return at any of these keeps what is shown.
+   Pressing Return at any of these takes what is shown.
 
 ### Linux
 
@@ -67,7 +67,7 @@ You need three things:
    `3`; if you chose a key, paste it and press Enter), then whose papers to
    watch for, which topics to sort by, which arXiv categories to read, and
    whether arXiver should also fetch by itself every weekday.
-   Pressing Enter at any of these keeps what is shown.
+   Pressing Enter at any of these takes what is shown.
 
 The first start takes a minute while uv downloads what it needs. A key is
 stored in your computer's own password store (Windows Credential Manager,
@@ -87,7 +87,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | `s` | Turn the automatic daily fetch on or off |
 | `a` | Appearance: choose the colours of the digests |
 | `c` | Open the settings file |
-| `d` | Open the list of all digests |
+| `d` | Open the list of all weeks and digests |
 | `q` | Quit |
 
 **Fetching by hand.** Each fetch picks up from the last successful one, so
@@ -266,7 +266,7 @@ the difference between a provider's largest and smallest model is large.
   `claude auth login`, or install Claude Code. If it is installed but not
   found, put its full path in `[claude_code] command` in `config.toml`.
 - **Nothing happens on a schedule**: start arXiver and check that the menu
-  says *Automatic fetch: on*.
+  says *Automatic daily fetch: on*.
 - **Anything else**: `data/arxiver.log` records every run. Send that file
   along when you ask for help; it never contains your API key.
 
