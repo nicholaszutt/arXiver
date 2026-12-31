@@ -76,7 +76,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, urlopen
 
 APP = "arXiver"
-VERSION = "1.5"
+VERSION = "1.6"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -3989,11 +3989,12 @@ def _open_in_editor(path):
 # list of weeks and digests in the browser
 #
 # What the icon starts is the page itself, not arXiver: nothing has to
-# start up, and no window with text appears.  Beside it, among the
-# programs, is a second entry, "arXiver settings", which starts arXiver's
-# menu in a terminal window; on Linux the icon also has it under the right
-# mouse button.  (Windows and macOS give an icon no entry of its own
-# there, and Windows's "Run as administrator" would mean just that.)
+# start up, and no window with text appears.  arXiver's menu, in a
+# terminal window, is one step further: on Linux under the icon's right
+# mouse button, on Windows and macOS as a second entry beside it,
+# "arXiver settings".  (Those two give an icon no entry of its own under
+# the right button, and Windows's "Run as administrator" would mean just
+# that.)
 # Both hold this folder's place, so they are made again after the folder
 # has moved.
 # --------------------------------------------------------------------------
@@ -4084,7 +4085,8 @@ def _desktop_entry(index, icon, settings=None):
 
 def _settings_entry(launcher, icon):
     """The text of a Linux desktop entry that starts arXiver's menu, by
-    LAUNCHER, in a terminal."""
+    LAUNCHER, in a terminal.  It is not shown among the programs: the
+    icon's entry under the right mouse button starts it."""
     lines = ["[Desktop Entry]", "Type=Application", "Version=1.0",
              f"Name={SETTINGS_NAME}", f"Comment={_SETTINGS_ABOUT}",
              # Through sh: a desktop takes an entry whose program has a
@@ -4092,7 +4094,7 @@ def _settings_entry(launcher, icon):
              f"Exec=sh {_exec_argument(launcher)}"]
     if icon:
         lines.append("Icon=" + str(icon).replace("\\", "\\\\"))
-    lines += ["Terminal=true", "Categories=Science;"]
+    lines += ["Terminal=true", "NoDisplay=true", "Categories=Science;"]
     return "\n".join(lines) + "\n"
 
 
@@ -4251,10 +4253,10 @@ def make_icon(cfg):
     words = "It opens the list of your weeks and digests in your browser."
     if any("settings" in path.name for path in made):
         words += (f' For this menu, open "{SETTINGS_NAME}" beside it among '
-                  "your programs"
-                  + ("" if sys.platform in ("win32", "darwin") else
-                     ", or click the icon with the right mouse button")
-                  + ".")
+                  "your programs."
+                  if sys.platform in ("win32", "darwin") else
+                  " For this menu, click the icon with the right mouse "
+                  'button and choose "Settings, and fetch now".')
     words += (" If you move or rename this folder, make the icon again. To "
               "be rid of it, delete it like any other file.")
     return True, (f"{APP}'s icon is made:\n"

@@ -1859,15 +1859,17 @@ class Icon(unittest.TestCase):
         settings = entry.with_name("arxiver-settings.desktop")
         on_desktop = self.desktop / "arXiver.desktop"
         self.assertIn(f"  {entry}\n  {on_desktop}\n  {settings}\n", message)
-        # The second entry starts arXiver's menu in a terminal, and the
-        # icon has it under the right mouse button.
-        self.assertIn('open "arXiver settings" beside it', message)
+        # The icon has arXiver's menu under the right mouse button.  The
+        # entry that starts it in a terminal is not shown as a second
+        # program.
+        self.assertNotIn("beside it", message)
         self.assertIn("right mouse button", message)
         launcher = Path(arxiver.__file__).parent / "arXiver.sh"
         menu = settings.read_text(encoding="utf-8")
         self.assertIn('\nName=arXiver settings\n', menu)
         self.assertIn(f'\nExec=sh "{launcher}"\n', menu)
-        self.assertIn("\nTerminal=true\n", menu)
+        self.assertIn("\nTerminal=true\nNoDisplay=true\n", menu)
+        self.assertNotIn("NoDisplay", entry.read_text(encoding="utf-8"))
         text = entry.read_text(encoding="utf-8")
         self.assertTrue(text.endswith(
             "\nActions=settings;\n\n[Desktop Action settings]\n"
@@ -1976,6 +1978,7 @@ class Icon(unittest.TestCase):
             programs / "arXiver settings.lnk", folder / "arXiver.bat",
             folder / "icons" / "arXiver.ico")])
         self.assertIn(f"  {programs / 'arXiver settings.lnk'}\n", message)
+        self.assertIn('open "arXiver settings" beside it', message)
         self.assertNotIn("right mouse button", message)
 
     def test_asking_windows_for_a_shortcut(self):

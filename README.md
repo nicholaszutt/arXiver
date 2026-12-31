@@ -74,8 +74,7 @@ stored in your computer's own password store (Windows Credential Manager,
 macOS Keychain, or the Linux keyring), not in this folder.
 
 Afterwards, press `i` in the menu if you want an arXiver icon on your
-desktop that opens your digests, and an "arXiver settings" entry among your
-programs that opens this menu.
+desktop that opens your digests.
 
 ## Using it
 
@@ -92,7 +91,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | `a` | Appearance: choose the colours of the digests |
 | `c` | Open the settings file |
 | `d` | Open the list of all weeks and digests |
-| `i` | Put arXiver's icon on your desktop and among your programs, with "arXiver settings" beside it |
+| `i` | Put arXiver's icon on your desktop and among your programs |
 | `q` | Quit |
 
 **Fetching by hand.** Each fetch picks up from the last successful one, so
@@ -123,18 +122,20 @@ the list of your weeks and digests in your browser. It does not fetch
 anything, and no window with text appears: that is what the automatic
 fetch is for, or arXiver's menu.
 
-Beside the icon, among your programs, is a second entry called **arXiver
-settings**. It opens this menu in a window of its own, to fetch now or to
-change the settings, without your having to find the folder.
+One step further is this menu, in a window of its own, to fetch now or to
+change the settings without your having to find the folder. On Linux it is
+under the icon's right mouse button, as "Settings, and fetch now". Windows
+and Mac give an icon no entry of its own there, so on those a second entry
+called **arXiver settings** sits beside the icon.
 
-| | The icon | arXiver settings |
+| | The icon | This menu |
 |---|---|---|
-| Windows | on the Desktop and in the Start menu | in the Start menu |
-| Mac | in the Applications folder of your home folder, with a link on the Desktop (drag it to the Dock if you like) | in the same Applications folder |
-| Linux | among your applications, and a file on the Desktop (some desktops ask you to allow it before it starts) | among your applications; also under the right mouse button of the icon, as "Settings, and fetch now" |
+| Windows | on the Desktop and in the Start menu | "arXiver settings" in the Start menu |
+| Mac | in the Applications folder of your home folder, with a link on the Desktop (drag it to the Dock if you like) | "arXiver settings" in the same Applications folder |
+| Linux | among your applications, and a file on the Desktop (some desktops ask you to allow it before it starts) | the icon's right mouse button, among your applications |
 
-Both remember where this folder is, so press `i` again if you move or
-rename the folder. To be rid of them, delete them like any other file.
+The icon remembers where this folder is, so press `i` again if you move or
+rename the folder. To be rid of it, delete it like any other file.
 
 **A week on one page.** Besides the daily digests, every week (Monday to
 Sunday) gets a page of its own that puts its digests together, so that you
