@@ -144,8 +144,6 @@ command = "claude"
 # allow for the time and the cost, or lower this before the first run.
 first_run_days = 10
 # After a long break (holiday, laptop off), go back at most this many days.
-# (Never less than one digest interval of [schedule] every plus
-# lookback_days, so that a monthly digest leaves no gap.)
 max_catchup_days = 30
 # Each run looks this many days before the previous run as well, because
 # arXiv often announces a paper days after it was submitted.  Papers that an
@@ -155,13 +153,9 @@ lookback_days = 10
 
 
 [schedule]
-# Only used when the automatic fetch is turned on (s in the menu).
-# How often it builds a digest: "day" (every weekday), "week", "2 weeks" or
-# "month".  A digest holds everything since the one before, so a monthly
-# one is long: about 2500 papers in quant-ph, each sorted by the AI model.
-# arXiver asks for this the first time you start it.
-every = "day"
-# The digest is built at the first chance after this hour on a weekday.
+# Only used when the automatic daily fetch is turned on (s in the menu;
+# arXiver also asks the first time you start it).  arXiver then fetches
+# once per weekday, at the first chance after this hour.
 # The hour is in UTC (the same as GMT).  arXiv announces new papers around
 # 01:00 UTC, Monday to Friday.
 hour_utc = 6

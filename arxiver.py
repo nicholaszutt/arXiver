@@ -74,7 +74,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, urlopen
 
 APP = "arXiver"
-VERSION = "1.2"
+VERSION = "1.3"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -162,15 +162,6 @@ ARXIV_MAX_RETRIES = 5
 ARXIV_PAGE_SIZE = 100
 ARXIV_REQUEST_INTERVAL = 3.0
 WATCHED_NAMES_PER_QUERY = 40
-
-# How often the automatic fetch builds a digest: ([schedule] every, what
-# the menu calls it, days from one digest to the next).
-SCHEDULE_CHOICES = (
-    ("day", "every weekday", 1),
-    ("week", "once a week", 7),
-    ("2 weeks", "every two weeks", 14),
-    ("month", "once a month", 30),
-)
 # The colours a digest page may have: ([digest] theme, what the menu says
 # about it, whether it is a light or a dark page, its colours).  Every
 # theme gives the same eight colours in the same order:
@@ -274,8 +265,7 @@ _DEFAULTS = {
                     "command": "claude"},
     "fetch": {"first_run_days": 10, "max_catchup_days": 30,
               "lookback_days": 10},
-    "schedule": {"every": "day", "hour_utc": 6,
-                 "max_start_delay_minutes": 20},
+    "schedule": {"hour_utc": 6, "max_start_delay_minutes": 20},
     "classification": {"reader": "a researcher", "extra_rules": ""},
     "watched_authors": {"heading": "Authors you follow", "names": [],
                         "after": ""},
@@ -399,20 +389,6 @@ class Config:
         self.max_catchup_days = number("fetch", "max_catchup_days", 1, 60)
         self.first_run_days = number("fetch", "first_run_days", 1, 60)
 
-        self.schedule_every = _clean_space(value("schedule", "every")).lower()
-        for name, label, days in SCHEDULE_CHOICES:
-            if name == self.schedule_every:
-                self.schedule_label, self.schedule_days = label, days
-                break
-        else:
-            raise ConfigError(
-                '[schedule] every should be "day", "week", "2 weeks" or '
-                f'"month", but it is {value("schedule", "every")!r}')
-        # How far back a run after a break may look.  At least one digest
-        # interval plus the overlap, so that a monthly digest (or one that
-        # ran a few days late) leaves no gap behind it.
-        self.catchup_days = max(self.max_catchup_days,
-                                self.schedule_days + self.lookback_days)
         self.schedule_hour = number("schedule", "hour_utc", 0, 23)
         self.max_start_delay_minutes = number(
             "schedule", "max_start_delay_minutes", 0, 59)
@@ -741,18 +717,11 @@ def latest_slot(now, hour):
 
 
 def is_due(state, cfg, now=None):
-    """True if a scheduled slot has passed since the last successful run
-    and, for a digest less often than daily, enough days have too.  (Days
-    are counted by date, so the digest's weekday does not drift.)"""
+    """True if a scheduled slot has passed since the last successful run."""
     now = now or _utc_now()
     last_success = _parse_utc(state.get("last_success"))
-    if last_success is None:
-        return True
-    slot = latest_slot(now, cfg.schedule_hour)
-    if last_success >= slot:
-        return False
-    return (cfg.schedule_days == 1
-            or (slot.date() - last_success.date()).days >= cfg.schedule_days)
+    return (last_success is None
+            or last_success < latest_slot(now, cfg.schedule_hour))
 
 
 def announcement_between(start, end):
@@ -2901,7 +2870,7 @@ def run(cfg, args, state, scheduled):
                     "announcement.")
     else:
         window_start = max((last_success or now) - lookback,
-                           now - timedelta(days=cfg.catchup_days))
+                           now - timedelta(days=cfg.max_catchup_days))
         coverage = (f"Papers submitted {window_start:%Y-%m-%d} to "
                     f"{now:%Y-%m-%d} (UTC) that no earlier digest lists.")
 
@@ -3638,48 +3607,33 @@ def ask_what_to_read(cfg):
 
 
 def ask_schedule(cfg):
-    """Ask whether, and how often, arXiver should build a digest by
-    itself; write the answer into config.toml and turn the automatic fetch
-    on or off.  Returns the settings to go on with, or None if the
-    question was closed."""
+    """Ask whether arXiver should also fetch by itself, every weekday,
+    and turn the automatic fetch on or off.  Enter says yes.  Returns the
+    settings to go on with, or None if the question was closed."""
     scheduled = schedule_status()
     print()
-    print("Should arXiver also fetch by itself and build a digest?")
-    for number, (_, label, _) in enumerate(SCHEDULE_CHOICES, 1):
-        print(f"  {number}  {label}")
-    print("  n  no: only when I start it")
-    print("A digest holds everything since the one before: about 100 "
-          "papers a day\nin quant-ph, so some 2500 in a month, each "
-          "sorted by the AI model.")
-    if cfg.week_page:
-        print("Whichever you choose, each week (Monday to Sunday) also "
-              "gets one page\nwith its digests together (w in the menu). "
-              "With 1 that page grows\nevery morning.")
-    now = cfg.schedule_label if scheduled else "no"
+    print("Should arXiver also fetch by itself every weekday? Each "
+          "morning's papers are\nthen waiting for you"
+          + (", and the week's page (w in the menu) grows day by day"
+             if cfg.week_page else "")
+          + ".\nThat is about 100 papers a day in quant-ph, each sorted "
+          "by the AI model.")
     while True:
         try:
-            answer = input(f"Type 1, 2, 3, 4 or n (Enter keeps: {now}): ")
+            answer = input("Type y or n (Enter: yes): ")
         except (EOFError, KeyboardInterrupt):
             print()
             return None
         answer = answer.strip().lower()
-        if answer == "":
+        if answer in ("", "y", "yes"):
+            if not scheduled:
+                print(schedule_on()[1])
             return cfg
         if answer in ("n", "no"):
             if scheduled:
                 print(schedule_off()[1])
             return cfg
-        if answer in ("1", "2", "3", "4"):
-            every = SCHEDULE_CHOICES[int(answer) - 1][0]
-            try:
-                cfg = _rewrite_config(lambda text: _with_setting(
-                    text, "schedule", "every", f'every = "{every}"'))
-            except ConfigError as error:
-                print(f"That could not be saved: {error}")
-                return cfg
-            print(schedule_on()[1])
-            return cfg
-        print("Please type 1, 2, 3, 4 or n.")
+        print("Please type y or n.")
 
 
 def ask_theme(cfg):
@@ -3720,16 +3674,19 @@ def ask_theme(cfg):
 
 def first_setup(cfg):
     """What a new folder is asked before anything else: the AI service,
-    then the three questions.  Returns the settings to go on with, or None
-    if a question was closed; it is then asked again at the next start."""
+    the three questions about what to read, and whether to fetch every
+    weekday without being started.  Returns the settings to go on with,
+    or None if a question was closed; it is then asked again at the next
+    start."""
     if not _load_state().get("provider_chosen"):
         cfg = choose_provider(cfg, first_time=True)
         if not _load_state().get("provider_chosen"):
             return None
     print()
-    print("Four more questions, about what you want to read and how "
-          "often. Enter keeps\nwhat is shown; all of it can be changed "
-          "later (t and s in the menu, or\nconfig.toml).")
+    print("Four more questions: three about what you want to read, and "
+          "whether arXiver\nshould fetch by itself. Enter takes what is "
+          "shown; all of it can be changed\nlater (t and s in the menu, "
+          "or config.toml).")
     cfg = ask_what_to_read(cfg)
     if cfg is None:
         return None
@@ -4062,9 +4019,7 @@ def menu():
                 "ok": "signed in", "signed_out": "not signed in",
                 "missing": "Claude Code not found",
                 "unknown": "could not check"}[check_claude_code(cfg)])
-        print("  Automatic fetch:       "
-              + ((f"on, {cfg.schedule_label}" if cfg else "on")
-                 if scheduled else "off"))
+        print("  Automatic daily fetch: " + ("on" if scheduled else "off"))
         moved = state.get("schedule_folder")
         if scheduled and moved and moved != str(BASE_DIR):
             print("  Note: this folder has moved since the schedule was "
@@ -4081,8 +4036,8 @@ def menu():
         print("  p      Choose between Claude sign-in, Claude API key "
               "and OpenAI API key")
         print("  t      Change the authors, topics and arXiv categories")
-        print("  s      Automatic fetch: turn it on or off, or change how "
-              "often")
+        print(f"  s      Turn the automatic daily fetch "
+              f"{'off' if scheduled else 'on'}")
         print("  a      Appearance: choose the colours of the digests")
         print("  c      Open the settings file (config.toml)")
         print("  d      Open the list of digests")
@@ -4114,7 +4069,7 @@ def menu():
         elif choice == "t":
             ask_what_to_read(cfg)
         elif choice == "s":
-            ask_schedule(cfg)
+            print((schedule_off() if scheduled else schedule_on())[1])
         elif choice == "a":
             ask_theme(cfg)
         elif choice == "w":
@@ -4171,7 +4126,7 @@ def main(argv=None):
     commands.add_parser(
         "week", help="open the page with the latest week's papers together")
     schedule_parser = commands.add_parser(
-        "schedule", help="turn the automatic fetch on or off")
+        "schedule", help="turn the automatic daily fetch on or off")
     schedule_parser.add_argument("action", choices=("on", "off", "status"))
     args = parser.parse_args(argv)
 

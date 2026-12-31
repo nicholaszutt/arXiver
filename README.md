@@ -43,7 +43,7 @@ You need three things:
 3. Answer the questions: first which AI model to use (type `1`, `2` or
    `3`; if you chose a key, paste it and press Enter), then whose papers to
    watch for, which topics to sort by, which arXiv categories to read, and
-   whether arXiver should also fetch by itself (and how often).
+   whether arXiver should also fetch by itself every weekday.
    Pressing Enter at any of these keeps what is shown.
 
 ### Mac
@@ -56,7 +56,7 @@ You need three things:
 3. Answer the questions: first which AI model to use (type `1`, `2` or
    `3`; if you chose a key, paste it and press Return), then whose papers to
    watch for, which topics to sort by, which arXiv categories to read, and
-   whether arXiver should also fetch by itself (and how often).
+   whether arXiver should also fetch by itself every weekday.
    Pressing Return at any of these keeps what is shown.
 
 ### Linux
@@ -66,7 +66,7 @@ You need three things:
 3. Answer the questions: first which AI model to use (type `1`, `2` or
    `3`; if you chose a key, paste it and press Enter), then whose papers to
    watch for, which topics to sort by, which arXiv categories to read, and
-   whether arXiver should also fetch by itself (and how often).
+   whether arXiver should also fetch by itself every weekday.
    Pressing Enter at any of these keeps what is shown.
 
 The first start takes a minute while uv downloads what it needs. A key is
@@ -84,7 +84,7 @@ Start arXiver the same way each time. The menu shows when it last ran:
 | `k` | Enter or change the API key (or check the Claude Code sign-in) |
 | `p` | Choose again between Claude sign-in, Claude API key and OpenAI API key |
 | `t` | Change the authors to watch, the topics and the arXiv categories |
-| `s` | Automatic fetch: turn it on or off, or change how often |
+| `s` | Turn the automatic daily fetch on or off |
 | `a` | Appearance: choose the colours of the digests |
 | `c` | Open the settings file |
 | `d` | Open the list of all digests |
@@ -97,15 +97,12 @@ long break it goes back at most 30 days. The very first run reports the last
 through Claude Code); to start smaller, lower `first_run_days` in
 `config.toml` before that run. Papers are never repeated between digests.
 
-**Fetching automatically.** Press `s` and choose how often arXiver should
-build a digest by itself: every weekday, once a week, every two weeks or
-once a month. (The first start asks this too.) Every weekday suits most
-people: each fetch is then small, and the week's page (below) has
-yesterday's papers every morning. It fetches shortly after the
-hour set in the settings (06:00 UTC unless you change it) on the day a
-digest is due, or as soon as your computer is next on. A digest holds
-everything since the one before, so a monthly one is long: about 2500
-papers in quant-ph. Turning it on needs no
+**Fetching automatically.** arXiver can fetch by itself every weekday, so
+that each morning's papers are waiting for you and the week's page (below)
+grows day by day. The first start asks whether you want this, and pressing
+Enter there says yes; `s` in the menu turns it off or on again later. It
+fetches shortly after the hour set in the settings (06:00 UTC unless you
+change it), or as soon as your computer is next on. Turning it on needs no
 administrator rights. If you later move or rename the folder, press `s`
 twice to turn it off and on again. On a Mac, keep the folder outside
 Documents, Desktop and Downloads if you use this, because macOS restricts

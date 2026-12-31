@@ -189,39 +189,6 @@ class Schedule(unittest.TestCase):
         self.assertFalse(arxiver.is_due(
             {"last_success": "2026-12-28T06:30:00+00:00"}, cfg, now))
 
-    def test_is_due_less_often(self):
-        def due(every, last, now):
-            raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
-            raw["schedule"]["every"] = every
-            return arxiver.is_due({"last_success": last + "+00:00"},
-                                  arxiver.Config(raw), now)
-        monday = "2026-12-21T06:15:00"
-        # Weekly: not on the days between, and again the Monday after,
-        # at the slot, although that is a little under 7 times 24 hours.
-        self.assertFalse(due("week", monday, utc(2026, 12, 25, 9)))
-        self.assertFalse(due("week", monday, utc(2026, 12, 28, 5)))
-        self.assertTrue(due("week", monday, utc(2026, 12, 28, 6)))
-        self.assertFalse(due("2 weeks", monday, utc(2026, 12, 28, 9)))
-        self.assertTrue(due("2 weeks", monday, utc(2027, 1, 4, 9)))
-        self.assertFalse(due("month", monday, utc(2027, 1, 19, 9)))
-        self.assertTrue(due("month", monday, utc(2027, 1, 20, 9)))
-        # A machine that was off runs at its next chance.
-        self.assertTrue(due("week", monday, utc(2027, 1, 6, 9)))
-
-    def test_looking_back_fits_the_schedule(self):
-        def catchup(every, **fetch):
-            raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
-            raw["schedule"]["every"] = every
-            raw["fetch"].update(fetch)
-            return arxiver.Config(raw).catchup_days
-        self.assertEqual(catchup("day"), 30)
-        self.assertEqual(catchup("2 weeks"), 30)
-        self.assertEqual(catchup("month"), 40)  # 30 days and 10 of overlap
-        self.assertEqual(catchup("month", max_catchup_days=60), 60)
-        self.assertEqual(catchup("week", max_catchup_days=5), 17)
-        with self.assertRaises(arxiver.ConfigError):
-            catchup("fortnight")
-
     def test_announcement_between(self):
         # Friday 14:00 to Sunday: nothing is announced at the weekend.
         self.assertFalse(arxiver.announcement_between(
@@ -886,25 +853,36 @@ class ProviderChoice(unittest.TestCase):
         self.assertIsNotNone(self.answer(arxiver.first_setup,
                                          "", "", "", ""))
         self.assertTrue(arxiver._load_state()["setup_done"])
-        # Enter at every question: nothing written, nothing scheduled.
+        # Enter at every question: nothing written, and the automatic
+        # daily fetch is on.
         self.assertEqual(self.config.read_text(encoding="utf-8"), before)
-        self.assertEqual(self.schedule, [])
-
-    def test_how_often(self):
-        cfg = self.answer(arxiver.ask_schedule, "7", "3")
-        self.assertEqual((cfg.schedule_every, cfg.schedule_days),
-                         ("2 weeks", 14))
         self.assertEqual(self.schedule, [True])
-        self.assertIn('\nevery = "2 weeks"\n',
-                      self.config.read_text(encoding="utf-8"))
-        # n turns it off again and leaves the setting.
-        cfg = self.answer(arxiver.ask_schedule, "N")
+
+    def test_fetching_by_itself(self):
+        before = self.config.read_text(encoding="utf-8")
+        # An answer that is neither is asked again; y turns it on.
+        self.assertIsNotNone(self.answer(arxiver.ask_schedule, "7", "Y"))
+        self.assertEqual(self.schedule, [True])
+        # On already: yes does nothing.  n turns it off.
+        self.answer(arxiver.ask_schedule, "")
+        self.assertEqual(self.schedule, [True])
+        self.answer(arxiver.ask_schedule, "N")
         self.assertEqual(self.schedule, [True, False])
-        self.assertEqual(cfg.schedule_every, "2 weeks")
         # Off already: n does nothing.
         self.answer(arxiver.ask_schedule, "n")
         self.assertEqual(self.schedule, [True, False])
         self.assertIsNone(self.answer(arxiver.ask_schedule))
+        # There is one schedule, every weekday; nothing is written, and
+        # a setting from an earlier version is passed over.
+        self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+        for path in (EXAMPLE, SHIPPED):
+            self.assertNotIn("every", tomllib.loads(
+                path.read_text(encoding="utf-8"))["schedule"])
+        raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["schedule"]["every"] = "month"
+        self.assertTrue(arxiver.is_due(
+            {"last_success": "2026-12-25T07:00:00+00:00"},
+            arxiver.Config(raw), utc(2026, 12, 28, 9)))
 
     def test_the_colours(self):
         folder = self.folder / "summaries"
