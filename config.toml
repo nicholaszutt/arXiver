@@ -47,8 +47,8 @@ format = "html"
 #   "nico"       dark, orange with light blue (the author's own)
 # A change shows in the digests you already have as well.
 theme = "auto"
-# Open a page in your browser when a run finishes?  (The page of the
-# last days, see [week] below; the digest itself if that page is off.)
+# Open a page in your browser when a run finishes?  (The page of the week
+# so far, see [week] below; the digest itself if those pages are off.)
 #   "manual"  only after runs you start yourself
 #   "always"  also after automatic (scheduled) runs
 #   "never"
@@ -64,14 +64,16 @@ top_picks_min_score = 7
 
 
 [week]
-# One page, summaries/week.html, shows the papers of the last days
+# Each week, Monday to Sunday, gets one page that shows its digests
 # together: one set of top picks, then each section with its papers from
-# all those days, the best-scored first.  arXiver writes it again after
-# every fetch, so it is the one page to bookmark; w in arXiver's menu
-# opens it.
-# How many days it looks back.  0 switches the page off.
-days = 7
-# How many papers its "Top picks" may hold.  0 leaves that section out.
+# all the week's days, the best-scored first.  The page names the days it
+# has at its top.  arXiver writes it again after every fetch, so it grows
+# through the week; the first fetch of the next week starts a new page.
+# The list of digests (summaries/index.html) has the weeks on the left and
+# the days on the right, and w in arXiver's menu opens the latest week.
+# false switches these pages off.
+page = true
+# How many papers a week's "Top picks" may hold.  0 leaves that section out.
 # (A paper needs the score that top_picks_min_score in [digest] sets.)
 top_picks = 10
 

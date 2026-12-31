@@ -1312,7 +1312,10 @@ class Output(unittest.TestCase):
 
 
 class Week(unittest.TestCase):
-    """The page that puts the digests of the last days together."""
+    """The pages that put the digests of one week together, and the list
+    that names them."""
+
+    MONDAY = utc(2026, 12, 28).date()
 
     def setUp(self):
         import tempfile
@@ -1356,14 +1359,27 @@ class Week(unittest.TestCase):
             "unclassified": [], "watched": list(watched),
             "total": len(papers)})
 
-    def week(self, when=utc(2026, 12, 30, 9), cfg=None):
-        return arxiver.build_week(cfg or self.cfg, self.state, when)
+    def file(self, monday=MONDAY):
+        return self.pages / f"arXiver_week_{monday:%Y%m%d}.html"
+
+    def text(self, monday=MONDAY):
+        return self.file(monday).read_text(encoding="utf-8")
+
+    def week(self, monday=MONDAY, cfg=None):
+        """The page of the week of MONDAY as it would be made now."""
+        weeks = arxiver._weeks(self.state)
+        mondays = [start for start, _ in weeks]
+        at = mondays.index(monday)
+        return arxiver.build_week(
+            cfg or self.cfg, monday, weeks[at][1],
+            mondays[at - 1] if at else None,
+            mondays[at + 1] if at + 1 < len(mondays) else None)
 
     def three_digests(self):
-        """Digests of 22, 26 and 29 December; the first is too old for
-        the page of 30 December."""
-        self.digest(utc(2026, 12, 22, 9), [self.paper(1, "TRAPPED-IONS", 10)])
-        self.digest(utc(2026, 12, 26, 9), [
+        """Digests of Wednesday 23 December, in one week, and of Monday
+        28 and Wednesday 30 December, in the next."""
+        self.digest(utc(2026, 12, 23, 9), [self.paper(1, "TRAPPED-IONS", 10)])
+        self.digest(utc(2026, 12, 28, 9), [
             self.paper(2, "TRAPPED-IONS", 9),
             self.paper(3, "UNRELATED", 5)])
         # Paper 4 is by a watched author; the search for those authors
@@ -1374,7 +1390,7 @@ class Week(unittest.TestCase):
                      watched_name="Chris Monroe")
         outside = dict(self.paper(6, authors=by_watched),
                        watched_name="Chris Monroe")
-        self.digest(utc(2026, 12, 29, 9), [
+        self.digest(utc(2026, 12, 30, 9), [
             self.paper(4, "TRAPPED-IONS", 9, authors=by_watched),
             self.paper(5, "UNRELATED", 8)],
             watched=[again, outside], warnings=["Something <odd>."])
@@ -1389,18 +1405,19 @@ class Week(unittest.TestCase):
         return page.split(f"<h2>{heading}</h2>", 1)[1].split(
             "\n</details>")[0]
 
-    def test_the_days_together(self):
+    def test_the_days_of_a_week_together(self):
         self.three_digests()
-        # Writing a digest writes this page, as of that moment.
-        self.assertEqual(
-            (self.pages / "week.html").read_text(encoding="utf-8"),
-            self.week(utc(2026, 12, 29, 9)))
-        page = self.week()
-        self.assertIn("The last 7 days, 23 December to 30 December 2026 "
-                      "&middot; updated Wednesday 30 December 2026, 09:00 "
-                      "UTC", page)
-        self.assertIn("5 papers from 2 digests", page)
-        self.assertNotIn("Paper 1", page)  # eight days old
+        # Writing a digest writes the page of its week.
+        page = self.text()
+        self.assertEqual(page, self.week())
+        # The days it has are named at the top.
+        self.assertIn('<header data-week-ends="2027-01-04T00:00:00+00:00">\n'
+                      "<h1>", page)
+        self.assertIn('</h1>\n<p class="range">Monday 28 December &ndash; '
+                      "Wednesday 30 December 2026</p>\n"
+                      "<p>5 papers from the digests of 2 days &middot; "
+                      "updated Wednesday 30 December, 09:00 UTC", page)
+        self.assertNotIn("Paper 1", page)  # the week before
         # One set of top picks for all the days: the best-scored first
         # and, of equals, the newest.
         self.assertEqual(self.titles(page, "Top picks"),
@@ -1420,60 +1437,191 @@ class Week(unittest.TestCase):
         self.assertIn("Relevance 9/10", watched)
         # Each paper says which digest it came in, and the latest
         # digest's are marked.
-        self.assertIn('<article class="paper" data-day="20261229">\n'
+        self.assertIn('<article class="paper" data-day="20261230">\n'
                       '<h3><span class="score high" title="How much this '
                       'is worth your time, from 1 to 10">Relevance 9/10'
                       '</span><span class="new">New</span>'
                       '<a href="https://arxiv.org/abs/2612.00004v1">', page)
-        self.assertIn('<a href="arXiver_20261229.html">digest of Tue 29 Dec'
+        self.assertIn('<a href="arXiver_20261230.html">digest of Wed 30 Dec'
                       "</a>", page)
-        self.assertIn('data-day="20261226">\n<h3><span class="score high" '
+        self.assertIn('data-day="20261228">\n<h3><span class="score high" '
                       'title="How much this is worth your time, from 1 to '
                       '10">Relevance 9/10</span><a href=', page)
-        # The buttons that show one day only.
+        # The buttons that show one day only, Monday first.
         self.assertIn('data-day="" aria-pressed="true">All 2 days<b>5</b>'
                       "</button>", page)
-        self.assertLess(page.index(">Tue 29 Dec<b>3</b></button>"),
-                        page.index(">Sat 26 Dec<b>2</b></button>"))
+        self.assertLess(page.index(">Mon 28 Dec<b>2</b></button>"),
+                        page.index(">Wed 30 Dec<b>3</b></button>"))
         # Only the latest digest's warnings, with its day.
-        self.assertIn('<p class="warning">Tue 29 Dec: Something &lt;odd&gt;.'
+        self.assertIn('<p class="warning">Wed 30 Dec: Something &lt;odd&gt;.'
                       "</p>", page)
         self.assertIn("Abstract 5 &lt;b&gt;.", page)
         script = page.split("<script>", 1)[1].split("</script>", 1)[0]
         self.assertNotIn("</", script)
         self.assertNotIn("innerHTML", script)
-        self.assertIn("days >= 4", script)
         page.encode("ascii")
-        # The other pages lead here.
-        self.assertIn('<a class="button" href="week.html">The last 7 days '
-                      "on one page</a>",
-                      (self.pages / "index.html").read_text(encoding="utf-8"))
-        self.assertIn('<a href="week.html">The last 7 days together</a>',
-                      (self.pages / "arXiver_20261229.html").read_text(
-                          encoding="utf-8"))
+        # Each digest leads to the page of its own week.
+        for day, monday in (("30", "20261228"), ("23", "20261221")):
+            self.assertIn(
+                f'<a href="arXiver_week_{monday}.html">The whole week on '
+                "one page</a>",
+                (self.pages / f"arXiver_202612{day}.html").read_text(
+                    encoding="utf-8"))
+
+    def test_a_week_grows_and_the_next_starts_a_new_page(self):
+        def top(monday=self.MONDAY):
+            return re.search(r'<p class="range">(.*?)</p>',
+                             self.text(monday)).group(1)
+
+        self.assertFalse(self.file().exists())
+        self.digest(utc(2026, 12, 28, 9), [self.paper(1, "UNRELATED", 2)])
+        self.assertEqual(top(), "Monday 28 December 2026")
+        self.digest(utc(2026, 12, 29, 9), [self.paper(2, "UNRELATED", 2)])
+        self.assertEqual(
+            top(), "Monday 28 December &ndash; Tuesday 29 December 2026")
+        self.digest(utc(2026, 12, 31, 14), [self.paper(3, "UNRELATED", 2)])
+        self.assertEqual(
+            top(), "Monday 28 December &ndash; Thursday 31 December 2026")
+        self.assertIn("3 papers from the digests of 3 days &middot; updated "
+                      "Thursday 31 December, 14:00 UTC", self.text())
+        self.assertEqual(self.titles(self.text(), "Unrelated papers"),
+                         ["Paper 3", "Paper 2", "Paper 1"])
+        # A digest at the weekend belongs to the same week, and the year
+        # is named where it changes.
+        self.digest(utc(2027, 1, 3, 23), [self.paper(4, "UNRELATED", 2)])
+        self.assertEqual(
+            top(), "Monday 28 December 2026 &ndash; Sunday 3 January 2027")
+        # The first digest of the next week starts a new page.  The old
+        # one stays as it was but for the link to the new one.
+        before = self.text()
+        self.assertEqual(before.count(arxiver._NEXT_WEEK_MARK), 1)
+        next_monday = utc(2027, 1, 4).date()
+        self.digest(utc(2027, 1, 5, 9), [self.paper(5, "UNRELATED", 2)])
+        self.assertEqual(top(next_monday), "Tuesday 5 January 2027")
+        self.assertNotIn("Paper 4", self.text(next_monday))
+        self.assertIn('<a href="arXiver_week_20261228.html">The week before'
+                      "</a> &middot; ", self.text(next_monday))
+        link = (' &middot; <a href="arXiver_week_20270104.html">The week '
+                "after</a>")
+        self.assertEqual(self.text(), before.replace(
+            arxiver._NEXT_WEEK_MARK, link))
+        self.assertIn(link, self.text())
+        # From then on it is not written at all.
+        linked = self.text()
+        self.file().write_text(linked + "kept", encoding="utf-8")
+        self.digest(utc(2027, 1, 6, 9), [self.paper(6, "UNRELATED", 2)])
+        self.assertEqual(self.text(), linked + "kept")
+        self.assertEqual(
+            top(next_monday),
+            "Tuesday 5 January &ndash; Wednesday 6 January 2027")
+
+    def test_the_days_as_text(self):
+        def text(first, last, **how):
+            return arxiver._range_text(utc(*first), utc(*last), **how)
+
+        self.assertEqual(text((2026, 12, 28, 9), (2026, 12, 28, 17)),
+                         "Monday 28 December 2026")
+        self.assertEqual(text((2026, 12, 1), (2026, 12, 4), short=True),
+                         "Tue 1 Dec &ndash; Fri 4 Dec 2026")
+        self.assertEqual(text((2026, 12, 28), (2027, 1, 1), short=True),
+                         "Mon 28 Dec 2026 &ndash; Fri 1 Jan 2027")
+        self.assertEqual(arxiver._week_start(utc(2027, 1, 3, 23, 59)),
+                         self.MONDAY)
+        self.assertEqual(arxiver._week_start(utc(2026, 12, 28, 0, 0)),
+                         self.MONDAY)
+
+    def test_the_list_has_the_weeks_beside_the_days(self):
+        self.three_digests()
+        index = (self.pages / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(index, arxiver.build_index(self.cfg, self.state))
+        columns = index.split('<div class="columns" id="digests">\n', 1)[1]
+        weeks, days = columns.split("<section><h2>Days</h2>")
+        self.assertTrue(weeks.startswith("<section><h2>Weeks</h2>"))
+        # The newest first, each with the days it has.
+        self.assertEqual(re.findall(r"<li>.*</li>", weeks), [
+            '<li><a href="arXiver_week_20261228.html">Mon 28 Dec &ndash; '
+            "Wed 30 Dec 2026</a><span>2 days, 4 papers</span></li>",
+            '<li><a href="arXiver_week_20261221.html">Wed 23 Dec 2026</a>'
+            "<span>1 day, 1 paper</span></li>"])
+        self.assertEqual(re.findall(r'<li><a href="([^"]*)"', days), [
+            "arXiver_20261230.html", "arXiver_20261228.html",
+            "arXiver_20261223.html"])
+        # The search hides both lists at once.
+        self.assertIn(".columns[hidden] { display: none; }", index)
+        self.assertEqual(index.count('id="digests"'), 1)
+        # A week whose page somebody deleted is not listed.
+        self.file().unlink()
+        self.assertNotIn("arXiver_week_20261228",
+                         arxiver.build_index(self.cfg, self.state))
+        # Before the first digest.
+        empty = arxiver.build_index(self.cfg, {})
+        self.assertIn("<li>No weeks yet.</li>", empty)
+        self.assertIn("<li>No digests yet.</li>", empty)
+
+    def test_earlier_weeks_get_their_pages(self):
+        """Digests from before there were such pages, or whose week's
+        page was deleted."""
+        off = arxiver.Config(dict(self.raw, week={"page": False}))
+        self.digest(utc(2026, 12, 16, 9), [self.paper(1, "UNRELATED", 8)],
+                    cfg=off)
+        self.digest(utc(2026, 12, 23, 9), [self.paper(2, "UNRELATED", 8)],
+                    cfg=off)
+        self.assertEqual(list(self.pages.glob("arXiver_week_*")), [])
+        self.digest(utc(2026, 12, 30, 9), [self.paper(3, "UNRELATED", 8)])
+        first, second = utc(2026, 12, 14).date(), utc(2026, 12, 21).date()
+        self.assertEqual(self.titles(self.text(first), "Unrelated papers"),
+                         ["Paper 1"])
+        self.assertEqual(self.text(second), self.week(second))
+        # They lead to each other; only the latest has no week after it.
+        self.assertNotIn("The week before", self.text(first))
+        self.assertIn('<a href="arXiver_week_20261221.html">The week after',
+                      self.text(first))
+        self.assertIn('<a href="arXiver_week_20261214.html">The week before',
+                      self.text(second))
+        self.assertIn('<a href="arXiver_week_20261228.html">The week after',
+                      self.text(second))
+        self.assertIn(arxiver._NEXT_WEEK_MARK, self.text())
+        index = (self.pages / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(index.count('<li><a href="arXiver_week_'), 3)
+        # Other settings reach the latest week's page only; a page that
+        # is missing is made again.
+        fewer = arxiver.Config(dict(self.raw, week={"top_picks": 0}))
+        self.file(first).unlink()
+        self.assertEqual(arxiver.write_weeks(fewer, self.state), self.file())
+        self.assertNotIn("Top picks", self.text())
+        self.assertNotIn("Top picks", self.text(first))
+        self.assertIn("Top picks", self.text(second))
 
     def test_one_digest_and_none(self):
-        page = self.week()
-        self.assertIn("No digest was made in the last 7 days.", page)
-        self.assertNotIn('id="days"', page)
-        self.assertIsNone(arxiver.write_week(self.cfg, self.state))
+        self.assertIsNone(arxiver.write_weeks(self.cfg, self.state))
+        self.pages.mkdir()
+        self.assertIsNone(arxiver.write_weeks(self.cfg, self.state))
         self.digest(utc(2026, 12, 29, 9), [self.paper(4, "TRAPPED-IONS", 9)])
-        page = self.week()
-        self.assertIn("1 paper from 1 digest,", page)
+        page = self.text()
+        self.assertIn("1 paper from the digest of 1 day &middot;", page)
+        self.assertIn('<p class="range">Tuesday 29 December 2026</p>', page)
         # With one digest nothing is newer than the rest, and one day
         # needs no buttons.
         self.assertNotIn('class="new"', page)
         self.assertNotIn('id="days"', page)
         self.assertIn('<p class="empty">Nothing here.</p>', page)
         self.assertIn('<p class="empty" hidden>Nothing here.</p>', page)
+        # Two digests on one day are one day.
+        self.digest(utc(2026, 12, 29, 15), [self.paper(5, "UNRELATED", 9)])
+        page = self.text()
+        self.assertIn("2 papers from the digest of 1 day &middot; updated "
+                      "Tuesday 29 December, 15:00 UTC", page)
+        self.assertIn('<p class="range">Tuesday 29 December 2026</p>', page)
+        self.assertEqual(page.count('<span class="new">New</span><a'), 2)
+        self.assertNotIn('id="days"', page)
 
     def test_a_paper_in_two_digests_is_shown_once(self):
-        self.digest(utc(2026, 12, 26, 9), [self.paper(2, "UNRELATED", 3)])
-        self.digest(utc(2026, 12, 29, 9), [self.paper(2, "TRAPPED-IONS", 9)])
-        page = self.week()
+        self.digest(utc(2026, 12, 28, 9), [self.paper(2, "UNRELATED", 3)])
+        self.digest(utc(2026, 12, 30, 9), [self.paper(2, "TRAPPED-IONS", 9)])
+        page = self.text()
         self.assertEqual(self.titles(page, "Trapped-ion papers"), ["Paper 2"])
         self.assertEqual(self.titles(page, "Unrelated papers"), [])
-        self.assertIn("1 paper from 2 digests", page)
+        self.assertIn("1 paper from the digests of 2 days", page)
 
     def test_settings(self):
         self.three_digests()
@@ -1482,26 +1630,30 @@ class Week(unittest.TestCase):
             raw = dict(self.raw, week=week)
             return arxiver.Config(raw)
 
-        self.assertEqual((self.cfg.week_days, self.cfg.week_top_picks),
-                         (7, 10))
+        self.assertEqual((self.cfg.week_page, self.cfg.week_top_picks),
+                         (True, 10))
         # Both settings files show the settings.
         for path in (EXAMPLE, SHIPPED):
             self.assertEqual(
                 tomllib.loads(path.read_text(encoding="utf-8"))["week"],
-                {"days": 7, "top_picks": 10})
-        page = self.week(cfg=cfg(days=2, top_picks=1))
-        self.assertIn("The last 2 days, 28 December to 30 December", page)
+                {"page": True, "top_picks": 10})
+        page = self.week(cfg=cfg(top_picks=1))
         self.assertEqual(self.titles(page, "Top picks"), ["Paper 4"])
-        self.assertNotIn("Paper 2", page)
-        self.assertIn("The last day,", self.week(cfg=cfg(days=1)))
         self.assertNotIn("Top picks", self.week(cfg=cfg(top_picks=0)))
-        with self.assertRaises(arxiver.ConfigError):
-            cfg(days=32)
-        # Switched off, or Org only: no such page, and nothing leads to it.
-        off = cfg(days=0)
+        for wrong in ({"top_picks": 51}, {"page": "yes"}, {"page": 1}):
+            with self.assertRaises(arxiver.ConfigError):
+                cfg(**wrong)
+        # A setting from an earlier version is passed over.
+        self.assertTrue(cfg(days=7).week_page)
+        # Switched off, or Org only: no such pages, and nothing leads to
+        # them.
+        off = cfg(page=False)
         self.assertFalse(off.week_page)
-        self.assertIsNone(arxiver.write_week(off, self.state))
-        self.assertNotIn("week.html", arxiver.build_index(off, self.state))
+        self.assertIsNone(arxiver.write_weeks(off, self.state))
+        index = arxiver.build_index(off, self.state)
+        self.assertNotIn("arXiver_week_", index)
+        self.assertIn('<ul class="digests" id="digests">', index)
+        self.assertNotIn('class="columns"', index)
         self.raw["digest"]["format"] = "org"
         self.assertFalse(arxiver.Config(self.raw).week_page)
         self.raw["digest"]["format"] = "both"
@@ -1511,7 +1663,7 @@ class Week(unittest.TestCase):
         self.three_digests()
         # The page takes what the search list has of such a digest, and
         # finds the watched author again.
-        (self.data / "arXiver_20261229.json").unlink()
+        (self.data / "arXiver_20261230.json").unlink()
         page = self.week()
         self.assertEqual(self.titles(page, "Top picks"),
                          ["Paper 4", "Paper 2", "Paper 5"])
@@ -1520,10 +1672,12 @@ class Week(unittest.TestCase):
         self.assertIn("This paper discusses thing 5.", page)
         self.assertNotIn("Abstract 5", page)
         self.assertIn("Abstract 2", page)
-        self.assertIn("5 papers from 2 digests", page)
+        self.assertIn("5 papers from the digests of 2 days", page)
         # A digest that somebody deleted is gone from this page too.
-        (self.pages / "arXiver_20261226.html").unlink()
-        self.assertNotIn("Paper 3", self.week())
+        (self.pages / "arXiver_20261228.html").unlink()
+        page = self.week()
+        self.assertNotIn("Paper 3", page)
+        self.assertIn('<p class="range">Wednesday 30 December 2026</p>', page)
 
     def test_changed_sections(self):
         self.three_digests()
@@ -1554,16 +1708,22 @@ class Week(unittest.TestCase):
         self.digest(utc(2026, 12, 29, 9), [self.paper(2, "UNRELATED", 2)])
         self.assertEqual([path.name for path in self.data.iterdir()],
                          ["arXiver_20261229.json"])
-        # The digests themselves stay.
+        # The digests themselves stay, and the page of their week.
         self.assertTrue((self.pages / "arXiver_20261120.html").exists())
+        self.assertIn("Abstract 1", self.text(utc(2026, 11, 16).date()))
 
-    def test_a_change_of_theme_reaches_it(self):
-        self.digest(utc(2026, 12, 29, 9), [self.paper(2, "UNRELATED", 2)])
+    def test_a_change_of_theme_reaches_the_latest(self):
+        self.three_digests()
+        earlier = utc(2026, 12, 21).date()
+        before = self.text(earlier)
         self.raw["digest"]["theme"] = "pink"
         with mock.patch.object(arxiver, "_load_state", lambda: self.state):
             arxiver.apply_theme(arxiver.Config(self.raw))
-        self.assertIn(arxiver.theme_css("pink"), (
-            self.pages / "week.html").read_text(encoding="utf-8"))
+        self.assertIn(arxiver.theme_css("pink"), self.text())
+        # An earlier week's page is not written again: it takes the
+        # colours from the file that every page links to.
+        self.assertEqual(self.text(earlier), before)
+        self.assertIn(arxiver._THEME_LINK, before)
 
     def test_a_run_writes_it_and_opens_it(self):
         """A whole run, with arXiv and the AI model played by the test."""
@@ -1586,7 +1746,8 @@ class Week(unittest.TestCase):
                 for p in new},
             load_seen=lambda: (set(seen[0]), set(seen[1])),
             save_seen=remember, _notify=lambda *a: None,
-            _open_path=opened.append, log=logged.append)
+            _open_path=opened.append, log=logged.append,
+            _utc_now=lambda: utc(2026, 12, 31, 14, 5))
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -1595,30 +1756,31 @@ class Week(unittest.TestCase):
                 scheduled=scheduled, dry_run=False, since=None,
                 no_delay=True), self.state, scheduled)
 
-        week = self.pages / "week.html"
+        week = self.file()
         self.assertEqual(run(), arxiver.EX_OK)
         self.assertEqual(opened, [week])
         page = week.read_text(encoding="utf-8")
-        self.assertIn("2 papers from 1 digest", page)
+        self.assertIn('<p class="range">Thursday 31 December 2026</p>', page)
+        self.assertIn("2 papers from the digest of 1 day", page)
         self.assertIn("A summary.", page)
         self.assertEqual(len(list(self.data.iterdir())), 1)
-        # Nothing new the next time: the page is written again all the
-        # same, since the days it covers have moved on; nothing opens.
-        week.unlink()
+        self.assertIn('<a href="arXiver_week_20261228.html">',
+                      (self.pages / "index.html").read_text(encoding="utf-8"))
+        # Nothing new the next time: nothing is written, nothing opens.
+        week.write_text(page + "kept", encoding="utf-8")
         self.assertEqual(run(), arxiver.EX_OK)
         self.assertIn("Nothing new since the last run.", logged)
-        self.assertIn("2 papers from 1 digest",
-                      week.read_text(encoding="utf-8"))
+        self.assertEqual(week.read_text(encoding="utf-8"), page + "kept")
         self.assertEqual(opened, [week])
         # A run that the schedule starts opens nothing, as before.
         papers.append(self.paper(4))
         self.assertEqual(run(scheduled=True), arxiver.EX_OK)
         self.assertEqual(opened, [week])
-        self.assertIn("3 papers from 2 digests",
+        self.assertIn("3 papers from the digest of 1 day",
                       week.read_text(encoding="utf-8"))
-        # With the page switched off, a run opens its own digest.
+        # With the pages switched off, a run opens its own digest.
         papers.append(self.paper(5))
-        self.raw["week"] = {"days": 0}
+        self.raw["week"] = {"page": False}
         self.assertEqual(run(arxiver.Config(self.raw)), arxiver.EX_OK)
         self.assertEqual(len(opened), 2)
         self.assertRegex(opened[1].name, r"^arXiver_\d{8}(_\d)?\.html$")
@@ -1631,13 +1793,20 @@ class Week(unittest.TestCase):
                 load_config=lambda: self.cfg), \
                 mock.patch("builtins.print"):
             self.assertEqual(arxiver.main(["week"]), arxiver.EX_FAILED)
+            self.digest(utc(2026, 12, 23, 9),
+                        [self.paper(1, "UNRELATED", 2)])
             self.digest(utc(2026, 12, 29, 9),
                         [self.paper(2, "UNRELATED", 2)])
-            (self.pages / "week.html").unlink()
+            # The latest week's page, made again if it is missing, and
+            # the list with it.
+            self.file().unlink()
+            (self.pages / "index.html").unlink()
             self.assertEqual(arxiver.main(["week"]), arxiver.EX_OK)
-            self.assertEqual(opened, [self.pages / "week.html"])
-            self.assertIn("Paper 2", opened[0].read_text(encoding="utf-8"))
-            self.raw["week"] = {"days": 0}
+            self.assertEqual(opened, [self.file()])
+            self.assertIn("Paper 2", self.text())
+            self.assertIn("arXiver_week_20261228.html", (
+                self.pages / "index.html").read_text(encoding="utf-8"))
+            self.raw["week"] = {"page": False}
             self.assertEqual(arxiver.open_week(arxiver.Config(self.raw)),
                              arxiver.EX_FAILED)
             self.assertEqual(len(opened), 1)

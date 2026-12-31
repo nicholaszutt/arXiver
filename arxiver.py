@@ -9,8 +9,8 @@
 """arXiver: a digest of new arXiv papers, sorted into your own categories.
 
 Everything lives in the folder that holds this file, wherever that is:
-config.toml (your settings), summaries/ (the digests, and week.html, which
-puts the last days' digests together) and data/ (state, cache and log).
+config.toml (your settings), summaries/ (the digests, and one page for each
+week that puts its digests together) and data/ (state, cache and log).
 All dates and times are UTC.
 
 How a run decides what to fetch
@@ -38,7 +38,7 @@ Usage
     arxiver.py run                  fetch whatever is new since the last run
     arxiver.py run --dry-run        fetch and count only: no AI calls, no files
     arxiver.py run --since DATE     report everything submitted since DATE
-    arxiver.py week                 open the page of the last days' papers
+    arxiver.py week                 open the page of the latest week's papers
     arxiver.py setup                enter or change the API key
     arxiver.py schedule on|off|status
 """
@@ -74,7 +74,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, urlopen
 
 APP = "arXiver"
-VERSION = "1.1"
+VERSION = "1.2"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -85,9 +85,11 @@ SEEN_PATH = DATA_DIR / "seen.json"
 SEARCH_INDEX_PATH = DATA_DIR / "search_index.json"
 SEARCH_DATA_NAME = "search-data.js"  # in summaries/, read by index.html
 THEME_FILE_NAME = "theme.css"  # in summaries/, linked from every page
-WEEK_FILE_NAME = "week.html"  # in summaries/: the last days' papers together
-# What each digest holds, kept as data: the page of the last days is put
-# together from it.  Kept a little longer than that page can look back.
+# In summaries/, a week's papers together: this, the week's Monday, ".html".
+WEEK_FILE_PREFIX = "arXiver_week_"
+# What each digest holds, kept as data: a week's page is put together from
+# it.  Kept longer than a week, so that a page that was deleted can be made
+# again.
 DIGEST_DATA_DIR = DATA_DIR / "digests"
 DIGEST_DATA_KEEP_DAYS = 35
 SEARCH_KEEP_DIGESTS = 500
@@ -261,7 +263,7 @@ _DEFAULTS = {
     "digest": {"title": "arXiv digest", "format": "html", "theme": "auto",
                "open_in_browser": "manual", "top_picks": 5,
                "top_picks_min_score": 7},
-    "week": {"days": 7, "top_picks": 10},
+    "week": {"page": True, "top_picks": 10},
     "ai": {"provider": "claude_code", "parallel_requests": 4},
     "openai": {"model": "gpt-6-luna",
                "base_url": "https://api.openai.com/v1"},
@@ -296,6 +298,8 @@ class Config:
             found = table.get(key, default)
             if key == "open_in_browser":
                 ok = isinstance(found, (bool, str))
+            elif isinstance(default, bool):
+                ok = isinstance(found, bool)
             elif isinstance(default, int):  # true/false is not a number
                 ok = isinstance(found, int) and not isinstance(found, bool)
             else:
@@ -350,13 +354,10 @@ class Config:
         self.top_picks_min_score = number("digest", "top_picks_min_score",
                                           1, 10)
 
-        self.week_days = number("week", "days", 0, 31)
         self.week_top_picks = number("week", "top_picks", 0, 50)
-        # The page of the last days is a web page: there is none where
-        # only Org is written.
-        self.week_page = bool(self.week_days) and self.format != "org"
-        self.week_label = ("The last day" if self.week_days == 1
-                           else f"The last {self.week_days} days")
+        # A week's page is a web page: there is none where only Org is
+        # written.
+        self.week_page = value("week", "page") and self.format != "org"
 
         self.provider = (value("ai", "provider").strip().lower()
                          .replace("-", "_"))
@@ -1795,8 +1796,9 @@ def apply_theme(cfg, state=None, index=True):
     not worth stopping for.
 
     Does nothing if the colours on file are the ones wanted.  Otherwise
-    it also writes the list of digests again, unless INDEX is false, and
-    adds the link to digests from before there were themes; those are
+    it also writes the list of digests and the latest week's page again,
+    unless INDEX is false, and adds the link to digests from before there
+    were themes; those are
     left alone as long as the theme is "auto", which is how they look
     anyway."""
     path = SUMMARY_DIR / THEME_FILE_NAME
@@ -1819,9 +1821,7 @@ def apply_theme(cfg, state=None, index=True):
                 if page.suffix == ".html" and page.is_file():
                     _link_theme(page)
         if index and (SUMMARY_DIR / "index.html").is_file():
-            _atomic_write(SUMMARY_DIR / "index.html",
-                          build_index(cfg, state), mode=0o644)
-            write_week(cfg, state)
+            write_lists(cfg, state)
     except (OSError, UnicodeError) as error:
         log(f"Could not save the digests' colours in {SUMMARY_DIR}: "
             f"{error}")
@@ -1889,6 +1889,8 @@ details.abstract > summary { cursor: pointer; color: var(--muted);
   font-size: .86rem; }
 details.abstract p { font-size: .92rem; border-left: 2px solid var(--line);
   padding-left: .8rem; }
+header p.range { margin: .1rem 0 .45rem; color: var(--fg);
+  font: 600 1.3rem/1.3 Georgia, "Iowan Old Style", serif; }
 .days { display: flex; flex-wrap: wrap; align-items: center;
   margin-top: .9rem; }
 .days .button b { margin-left: .35rem; }
@@ -1900,6 +1902,16 @@ details.abstract p { font-size: .92rem; border-left: 2px solid var(--line);
 ul.digests { list-style: none; padding: 0; }
 ul.digests li { padding: .55rem 0; border-bottom: 1px solid var(--line); }
 ul.digests span { color: var(--muted); font-size: .9rem; margin-left: .6rem; }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 0 2.4rem;
+  margin-top: 1.2rem; }
+.columns[hidden] { display: none; }
+.columns h2 { margin: 0; padding-bottom: .35rem;
+  border-bottom: 2px solid var(--line);
+  font: 600 1.2rem/1.3 Georgia, "Iowan Old Style", serif; }
+.columns ul.digests { margin: 0; }
+.columns ul.digests span { display: block; margin-left: 0; }
+@media (max-width: 40rem) { .columns { grid-template-columns: 1fr; }
+  .columns section + section { margin-top: 1.6rem; } }
 footer { margin-top: 3rem; color: var(--muted); font-size: .82rem; }
 """ + _MARK_CSS
 
@@ -1937,9 +1949,9 @@ def _page(title, body, theme, script=""):
 
 def _paper_html(paper, watched_name=None, section=None, high_score=10,
                 digest=None, new=False):
-    """One paper's box.  On the page of the last days, DIGEST is (file
-    name, when it was made) of the digest the paper came in, and NEW says
-    that this is the latest one."""
+    """One paper's box.  On a week's page, DIGEST is (file name, when it
+    was made) of the digest the paper came in, and NEW says that this is
+    the latest one."""
     authors = paper["authors"]
     shown = ", ".join(authors[:12])
     if len(authors) > 12:
@@ -2038,15 +2050,18 @@ def build_html(cfg, digest):
         out.append(_section_html(cfg, f"s{i}", heading, papers, collapsed,
                                  watched))
     out.append(f'<footer>Made by {APP} with {_h(cfg.model)}. '
-               + (f'<a href="{WEEK_FILE_NAME}">{cfg.week_label} together'
-                  '</a> &middot; ' if cfg.week_page else "")
+               + (f'<a href="{_week_file(_week_start(digest["now"]))}">'
+                  'The whole week on one page</a> &middot; '
+                  if cfg.week_page else "")
                + '<a href="index.html">All digests, and search</a></footer>')
     return _page(f"{cfg.title} - {digest['now']:%Y-%m-%d}", "\n".join(out),
                  cfg.theme)
 
 
 def build_index(cfg, state):
-    rows = []
+    """The list of everything: the weeks' pages on the left and the
+    digests on the right, the newest first, under one search box."""
+    days = []
     for item in reversed(state.get("digests", [])):
         if not (SUMMARY_DIR / str(item.get("file", ""))).exists():
             continue
@@ -2055,19 +2070,40 @@ def build_index(cfg, state):
         detail = f"{item.get('total', 0)} papers"
         if item.get("watched"):
             detail += f", {item['watched']} by authors you follow"
-        rows.append(f'<li><a href="{_h(item["file"])}">{_h(label)}</a>'
+        days.append(f'<li><a href="{_h(item["file"])}">{_h(label)}</a>'
                     f"<span>{_h(detail)}</span></li>")
-    body = (f"<header><h1>{_h(cfg.title)}</h1><p>All digests, newest "
-            "first.</p>"
-            + (f'<p><a class="button" href="{WEEK_FILE_NAME}">'
-               f"{cfg.week_label} on one page</a></p>"
-               if cfg.week_page else "") + "</header>\n"
+    weeks = []
+    for monday, found in reversed(_weeks(state) if cfg.week_page else []):
+        if not (SUMMARY_DIR / _week_file(monday)).is_file():
+            continue
+        count = len({when.date() for when, _, _ in found})
+        # The digests' own numbers, so the two columns agree.
+        total = sum(item.get("total", 0) for _, _, item in found
+                    if isinstance(item.get("total", 0), int))
+        weeks.append(
+            f'<li><a href="{_week_file(monday)}">'
+            f"{_range_text(found[0][0], found[-1][0], short=True)}</a>"
+            f"<span>{count} day{'' if count == 1 else 's'}, {total} "
+            f"paper{'' if total == 1 else 's'}</span></li>")
+    days = "\n".join(days) or "<li>No digests yet.</li>"
+    if cfg.week_page:
+        lists = ('<div class="columns" id="digests">\n'
+                 "<section><h2>Weeks</h2>\n"
+                 '<ul class="digests">\n'
+                 + ("\n".join(weeks) or "<li>No weeks yet.</li>")
+                 + "\n</ul></section>\n<section><h2>Days</h2>\n"
+                 f'<ul class="digests">\n{days}\n</ul></section>\n</div>')
+        about = ("On the left, each week's digests together on one page; "
+                 "on the right, each day's digest. The newest first.")
+    else:
+        lists = f'<ul class="digests" id="digests">\n{days}\n</ul>'
+        about = "All digests, newest first."
+    body = (f"<header><h1>{_h(cfg.title)}</h1><p>{about}</p></header>\n"
             '<input class="search" id="q" type="search" autocomplete="off" '
             'placeholder="Search every digest: words from a title, an '
             'author, a summary or a section">\n'
             '<p class="empty" id="note"></p>\n<div id="results"></div>\n'
-            '<ul class="digests" id="digests">\n'
-            + ("\n".join(rows) or "<li>No digests yet.</li>") + "\n</ul>")
+            + lists)
     return _page(cfg.title, body, cfg.theme, _SEARCH_SCRIPT)
 
 
@@ -2302,14 +2338,60 @@ def build_org(cfg, digest):
 
 
 # --------------------------------------------------------------------------
-# Output: the last days' papers on one page (summaries/week.html)
+# Output: a week's papers on one page (summaries/arXiver_week_<Monday>.html)
 #
-# A digest holds what one run found.  This page puts the digests of the
-# last [week] days together: one set of top picks, each section with its
-# papers from all those days, the best-scored first.  Every run writes it
-# again, so it is the one page to keep open or bookmark.  It is made from
-# the papers that write_digest keeps as data beside the state.
+# A digest holds what one run found.  A week's page puts the digests of one
+# week, Monday to Sunday, together: one set of top picks, each section with
+# its papers from all those days, the best-scored first.  Every run writes
+# the page of its week again, so that page grows from Monday on and says at
+# its top which days it has; the first digest of the next week starts a new
+# page and the old one stays as it is.  A page is made from the papers that
+# write_digest keeps as data beside the state.
 # --------------------------------------------------------------------------
+
+
+def _week_start(when):
+    """The Monday of the week that WHEN is in, as a date."""
+    return when.date() - timedelta(days=when.weekday())
+
+
+def _week_file(monday):
+    return f"{WEEK_FILE_PREFIX}{monday:%Y%m%d}.html"
+
+
+def _range_text(first, last, short=False):
+    """The days from FIRST to LAST, as HTML: "Monday 28 December &ndash;
+    Thursday 31 December 2026", or "Mon 28 Dec &ndash; Thu 31 Dec 2026" if
+    SHORT.  One day is named once, and the year twice only where it
+    changes."""
+    names = ("%a", "%b") if short else ("%A", "%B")
+
+    def text(day, year):
+        return (f"{day.strftime(names[0])} {day.day} "
+                f"{day.strftime(names[1])}" + (f" {day.year}" if year else ""))
+
+    first, last = first.date(), last.date()
+    if first == last:
+        return text(last, True)
+    return (f"{text(first, first.year != last.year)} &ndash; "
+            f"{text(last, True)}")
+
+
+def _weeks(state):
+    """The weeks that have a digest, the oldest first, as (Monday, digests)
+    with the digests as (when, file name, entry in the state), the oldest
+    first.  A digest that somebody deleted is left out."""
+    weeks = {}
+    for item in state.get("digests", []):
+        if not isinstance(item, dict):
+            continue
+        name = Path(str(item.get("file", ""))).name
+        when = _parse_utc(item.get("date"))
+        if name and when is not None and (SUMMARY_DIR / name).exists():
+            weeks.setdefault(_week_start(when), []).append(
+                (when, name, item))
+    return [(monday, sorted(found, key=lambda digest: digest[:2]))
+            for monday, found in sorted(weeks.items())]
 
 
 def _digest_data_path(file_name):
@@ -2317,8 +2399,8 @@ def _digest_data_path(file_name):
 
 
 def save_digest_data(cfg, state, digest, file_name):
-    """Keep the papers of DIGEST as data, and drop the data of digests
-    too old for the page of the last days."""
+    """Keep the papers of DIGEST as data, for the page of its week, and
+    drop the data of digests from long before."""
     papers, listed = [], {}
 
     def keep(paper, section, heading):
@@ -2413,10 +2495,8 @@ def _stored_papers(cfg, file_name, search_list):
     return papers, []
 
 
-def week_digests(cfg, state, now):
-    """The digests made in the [week] days before NOW, the newest first,
-    each as {"file", "when", "papers", "warnings"}."""
-    start = now - timedelta(days=cfg.week_days)
+def _search_list_reader():
+    """A function that gives the list the search uses, read once."""
     cache = []
 
     def search_list():
@@ -2425,20 +2505,17 @@ def week_digests(cfg, state, now):
             cache.append(found if isinstance(found, list) else [])
         return cache[0]
 
+    return search_list
+
+
+def week_digests(cfg, found, search_list):
+    """The digests FOUND of one week (see _weeks) with their papers, the
+    newest first, each as {"file", "when", "papers", "warnings"}."""
     digests = []
-    for item in state.get("digests", []):
-        if not isinstance(item, dict):
-            continue
-        name = Path(str(item.get("file", ""))).name
-        when = _parse_utc(item.get("date"))
-        # A digest that somebody deleted is left out here as well.
-        if (not name or when is None or when < start
-                or not (SUMMARY_DIR / name).exists()):
-            continue
+    for when, name, _ in reversed(found):
         papers, warnings = _stored_papers(cfg, name, search_list)
         digests.append({"file": name, "when": when, "papers": papers,
                         "warnings": warnings})
-    digests.sort(key=lambda digest: digest["when"], reverse=True)
     return digests
 
 
@@ -2508,9 +2585,10 @@ def week_sections(cfg, digests):
     return sections, per_day, len(listed)
 
 
-# On the page of the last days: the buttons that show one day's papers
-# only, with the counts to match, and a note if the page is old.  Without
-# the script the page shows everything, which is the whole week.
+# On a week's page: the buttons that show one day's papers only, with the
+# counts to match.  Without the script the page shows everything, which is
+# the whole week.  "New" marks what the latest digest added; once the week
+# is over there is no latest any more, and the script takes the marks away.
 _WEEK_SCRIPT = """
 (function () {
   var buttons = document.querySelectorAll('#days button');
@@ -2542,43 +2620,59 @@ _WEEK_SCRIPT = """
   for (var b = 0; b < buttons.length; b++) {
     buttons[b].addEventListener('click', choose);
   }
-  var note = document.getElementById('stale');
-  var made = Date.parse(
-    document.querySelector('header').getAttribute('data-updated'));
-  var days = Math.floor((Date.now() - made) / 86400000);
-  if (note && days >= %d) {
-    note.textContent = 'This page was last updated ' + days +
-      ' days ago. Start %s to fetch what is new.';
-    note.hidden = false;
+  var ends = Date.parse(
+    document.querySelector('header').getAttribute('data-week-ends'));
+  if (Date.now() >= ends) {
+    var marks = document.querySelectorAll('.new, #newnote');
+    for (var m = 0; m < marks.length; m++) {
+      marks[m].parentNode.removeChild(marks[m]);
+    }
   }
 })();
-""" % (4, APP)  # a weekend and a holiday may pass without a new digest
+"""
+
+# Where a week's page gets the link to the week after it, once that week
+# has a page (see _link_next_week).
+_NEXT_WEEK_MARK = "<!-- the next week -->"
 
 
-def build_week(cfg, state, now):
-    digests = week_digests(cfg, state, now)
+def _next_week_link(monday):
+    return (f' &middot; <a href="{_week_file(monday)}">The week after</a>')
+
+
+def build_week(cfg, monday, found, earlier=None, later=None,
+               search_list=None):
+    """The page of the week that starts on MONDAY, from its digests FOUND
+    (see _weeks).  EARLIER and LATER are the Mondays of the weeks before
+    and after it that have a page."""
+    digests = week_digests(cfg, found, search_list or _search_list_reader())
     sections, per_day, total = week_sections(cfg, digests)
     newest = digests[0] if len(digests) > 1 else None
-    start = now - timedelta(days=cfg.week_days)
-    out = [f'<header data-updated="{now.isoformat()}">',
+    first, last = digests[-1]["when"], digests[0]["when"]
+    ends = datetime.datetime.combine(
+        monday + timedelta(days=7), datetime.time(), datetime.timezone.utc)
+    count = len({digest["when"].date() for digest in digests})
+    out = [f'<header data-week-ends="{ends.isoformat()}">',
            f"<h1>{_h(cfg.title)}</h1>",
-           f"<p>{cfg.week_label}, {start:%d %B} to {now:%d %B %Y} &middot; "
-           f"updated {now:%A %d %B %Y}, {now:%H:%M} UTC"
-           + (f" &middot; {_h(cfg.name)}" if cfg.name else "") + "</p>"]
-    if digests:
-        out.append(
-            f"<p>{total} paper{'' if total == 1 else 's'} from "
-            f"{len(digests)} digest{'' if len(digests) == 1 else 's'}, the "
-            "best-scored first."
-            + (' <span class="new">New</span>marks those of the latest '
-               "digest." if newest else "") + "</p>")
-        out += [f'<p class="warning">{digests[0]["when"]:%a %d %b}: '
-                f"{_h(warning)}</p>" for warning in digests[0]["warnings"]]
-    else:
-        out.append(f'<p class="warning">No digest was made in '
-                   f"{cfg.week_label.lower()}. Start {APP} and press Enter "
-                   "to fetch what is new.</p>")
-    out.append('<p class="warning" id="stale" hidden></p>')
+           f'<p class="range">{_range_text(first, last)}</p>',
+           f"<p>{total} paper{'' if total == 1 else 's'} from the "
+           + ("digest of 1 day" if count == 1
+              else f"digests of {count} days")
+           + f" &middot; updated {last:%A} {last.day} {last:%B}, "
+           f"{last:%H:%M} UTC"
+           + (f" &middot; {_h(cfg.name)}" if cfg.name else "") + "</p>",
+           "<p>The best-scored first."
+           + (' <span id="newnote"><span class="new">New</span>marks the '
+              "papers of the latest digest.</span>" if newest else "")
+           + "</p>",
+           "<p>"
+           + (f'<a href="{_week_file(earlier)}">The week before</a> '
+              "&middot; " if earlier else "")
+           + '<a href="index.html">All weeks and days</a>'
+           + (_next_week_link(later) if later else _NEXT_WEEK_MARK)
+           + "</p>"]
+    out += [f'<p class="warning">{last:%a %d %b}: {_h(warning)}</p>'
+            for warning in digests[0]["warnings"]]
     out.append(_SEARCH_FORM)
     if len(per_day) > 1:
         out.append(
@@ -2590,7 +2684,7 @@ def build_week(cfg, state, now):
                 f'data-day="{day}" aria-pressed="false">'
                 f"{datetime.datetime.strptime(day, '%Y%m%d'):%a %d %b}"
                 f"<b>{per_day[day]}</b></button>"
-                for day in sorted(per_day, reverse=True)) + "</div>")
+                for day in sorted(per_day)) + "</div>")
     out.append("</header>")
     out.append("<nav>" + "".join(
         f'<a href="#s{i}">{_h(heading)}<b>{len(entries)}</b></a>'
@@ -2610,27 +2704,75 @@ def build_week(cfg, state, now):
                 new=digest is newest))
         out.append("</details>")
     out.append(f"<footer>Made by {APP}. "
-               '<a href="index.html">All digests, and search</a></footer>')
-    return _page(f"{cfg.title} - {cfg.week_label.lower()}", "\n".join(out),
+               '<a href="index.html">All weeks and days, and search</a>'
+               "</footer>")
+    return _page(f"{cfg.title} - week of {monday:%Y-%m-%d}", "\n".join(out),
                  cfg.theme, _WEEK_SCRIPT)
 
 
-def write_week(cfg, state=None, now=None):
-    """Write the page of the last days again.  Returns its path, or None
-    if there is no such page: it is switched off, or there are no digests
-    yet.  The digests are what a run is for and this page is made from
-    them, so a failure here is reported and no more."""
+def _write_if_changed(path, text):
+    """Write TEXT to PATH unless the file has it already (a folder that
+    is synced is better left alone).  True if the file is new."""
+    is_new = not path.is_file()
+    if is_new or path.read_text(encoding="utf-8") != text:
+        _atomic_write(path, text, mode=0o644)
+    return is_new
+
+
+def _link_next_week(path, monday):
+    """Give the week's page at PATH, which was the latest one when it was
+    made, the link to the week that starts on MONDAY."""
+    if not path.is_file():
+        return
+    text = path.read_text(encoding="utf-8")
+    if text.count(_NEXT_WEEK_MARK) == 1:
+        _atomic_write(path, text.replace(
+            _NEXT_WEEK_MARK, _next_week_link(monday)), mode=0o644)
+
+
+def write_weeks(cfg, state=None):
+    """Write the page of the latest week that has a digest, and the page
+    of any earlier week that has none yet.  Returns the path of the
+    latest week's page, or None if there is none: the pages are switched
+    off, or there are no digests yet.
+
+    The page of a week that is over is left as it was made: only the link
+    to the week after it is added.  The digests are what a run is for and
+    these pages are made from them, so a failure here is reported and no
+    more."""
     if not cfg.week_page or not SUMMARY_DIR.is_dir():
         return None
-    path = SUMMARY_DIR / WEEK_FILE_NAME
+    weeks = _weeks(_load_state() if state is None else state)
+    search_list = _search_list_reader()
+    latest = None
     try:
-        _atomic_write(path, build_week(
-            cfg, _load_state() if state is None else state,
-            now or _utc_now()), mode=0o644)
-    except OSError as error:
-        log(f"Could not write {path}: {error}")
-        return None
-    return path
+        for position, (monday, found) in enumerate(weeks):
+            path = SUMMARY_DIR / _week_file(monday)
+            is_last = position == len(weeks) - 1
+            if path.is_file() and not is_last:
+                continue
+            earlier = weeks[position - 1][0] if position else None
+            later = None if is_last else weeks[position + 1][0]
+            is_new = _write_if_changed(path, build_week(
+                cfg, monday, found, earlier, later, search_list))
+            if is_new and earlier:
+                _link_next_week(SUMMARY_DIR / _week_file(earlier), monday)
+            if is_last:
+                latest = path
+    except (OSError, UnicodeError) as error:
+        log(f"Could not write the weeks' pages in {SUMMARY_DIR}: {error}")
+    return latest
+
+
+def write_lists(cfg, state=None):
+    """Write the weeks' pages (see write_weeks) and then the list of all
+    weeks and digests, which names them.  Returns the path of the latest
+    week's page, or None."""
+    if state is None:
+        state = _load_state()
+    latest = write_weeks(cfg, state)
+    _write_if_changed(SUMMARY_DIR / "index.html", build_index(cfg, state))
+    return latest
 
 
 def _digest_stem(now):
@@ -2669,15 +2811,13 @@ def write_digest(cfg, state, digest):
     })
     state["digests"] = digests[-SEARCH_KEEP_DIGESTS:]
     update_search(cfg, digest, written[0].name)
-    apply_theme(cfg, state, index=False)  # the index is written next
-    _atomic_write(SUMMARY_DIR / "index.html", build_index(cfg, state),
-                  mode=0o644)
     try:
         save_digest_data(cfg, state, digest, written[0].name)
     except OSError as error:
         log(f"Could not keep the digest's papers in {DIGEST_DATA_DIR}: "
             f"{error}")
-    write_week(cfg, state, digest["now"])
+    apply_theme(cfg, state, index=False)  # the index is written next
+    write_lists(cfg, state)
     return written
 
 
@@ -2943,7 +3083,6 @@ def run(cfg, args, state, scheduled):
 
     if not new_papers and not watched_papers:
         log("Nothing new since the last run.")
-        write_week(cfg, state, now)  # a day has passed all the same
         if complete:
             remember([], [])
             state["last_success"] = now.isoformat()
@@ -3016,13 +3155,13 @@ def run(cfg, args, state, scheduled):
             f"{len(new_papers)} new papers, "
             f"{len(buckets[first['name']])} under {first['heading']}.",
             scheduled)
-    # The page to open: the last days together, which marks what this
-    # digest added, or else the digest itself.
+    # The page to open: the week so far, which marks what this digest
+    # added, or else the digest itself.
     page = next((p for p in written if p.suffix == ".html"), None)
-    week = SUMMARY_DIR / WEEK_FILE_NAME
+    week = SUMMARY_DIR / _week_file(_week_start(now))
     if page and cfg.week_page and week.is_file():
         page = week
-        log(f"{cfg.week_label} together: {week}")
+        log(f"The week so far: {week}")
     if page and (cfg.open_in_browser == "always" or
                  (cfg.open_in_browser == "manual" and not scheduled)):
         _open_path(page)
@@ -3513,9 +3652,9 @@ def ask_schedule(cfg):
           "papers a day\nin quant-ph, so some 2500 in a month, each "
           "sorted by the AI model.")
     if cfg.week_page:
-        print(f"Whichever you choose, one page shows "
-              f"{cfg.week_label.lower()}' papers together (w in\nthe "
-              "menu). With 1 it has yesterday's papers each morning.")
+        print("Whichever you choose, each week (Monday to Sunday) also "
+              "gets one page\nwith its digests together (w in the menu). "
+              "With 1 that page grows\nevery morning.")
     now = cfg.schedule_label if scheduled else "no"
     while True:
         try:
@@ -3933,7 +4072,7 @@ def menu():
         print()
         print("  Enter  Fetch new papers now")
         if cfg and cfg.week_page:
-            print(f"  w      Open {cfg.week_label.lower()}' papers, "
+            print("  w      Open the latest week: its papers "
                   "together on one page")
         if cfg and not cfg.needs_key:
             print("  k      Check the Claude Code sign-in")
@@ -3990,12 +4129,13 @@ def menu():
 
 
 def open_week(cfg):
-    """Write the page of the last days again and open it."""
+    """Open the page of the latest week that has a digest, after making
+    the weeks' pages that are missing."""
     if not cfg.week_page:
-        print("That page is switched off: see [week] days and [digest] "
-              "format in config.toml.")
+        print("The weeks' pages are switched off: see [week] page and "
+              "[digest] format in config.toml.")
         return EX_FAILED
-    path = write_week(cfg)
+    path = write_lists(cfg) if SUMMARY_DIR.is_dir() else None
     if path is None:
         print("There are no digests yet.")
         return EX_FAILED
@@ -4029,7 +4169,7 @@ def main(argv=None):
                             help=argparse.SUPPRESS)
     commands.add_parser("setup", help="enter or change the API key")
     commands.add_parser(
-        "week", help="open the page with the last days' papers together")
+        "week", help="open the page with the latest week's papers together")
     schedule_parser = commands.add_parser(
         "schedule", help="turn the automatic fetch on or off")
     schedule_parser.add_argument("action", choices=("on", "off", "status"))
