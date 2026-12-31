@@ -1828,7 +1828,7 @@ class Icon(unittest.TestCase):
                     STATE_PATH=folder / "data" / "state.json"),
                 mock.patch.object(Path, "home", return_value=self.home),
                 mock.patch.dict(os.environ, {
-                    "XDG_DATA_HOME": "",
+                    "XDG_DATA_HOME": "", "XDG_CURRENT_DESKTOP": "",
                     "APPDATA": str(self.home / "AppData" / "Roaming")})):
             patch.start()
             self.addCleanup(patch.stop)
@@ -1863,7 +1863,8 @@ class Icon(unittest.TestCase):
         # entry that starts it in a terminal is not shown as a second
         # program.
         self.assertNotIn("beside it", message)
-        self.assertIn("right mouse button", message)
+        self.assertIn("in the list of your applications, click it there "
+                      "with the right mouse button", " ".join(message.split()))
         launcher = Path(arxiver.__file__).parent / "arXiver.sh"
         menu = settings.read_text(encoding="utf-8")
         self.assertIn('\nName=arXiver settings\n', menu)
@@ -1892,6 +1893,36 @@ class Icon(unittest.TestCase):
         self.index.write_text("mine", encoding="utf-8")
         self.assertTrue(self.make("linux")[0])
         self.assertEqual(self.index.read_text(encoding="utf-8"), "mine")
+
+    def test_linux_an_earlier_entry(self):
+        # GNOME's desktop keeps its first reading of an entry whose menu
+        # alone changed, so the earlier entry is gone for some seconds
+        # before the new one is written.
+        entry = self.home / ".local/share/applications/arxiver.desktop"
+        pauses = []
+
+        def sleep(seconds):
+            pauses.append((seconds, entry.exists()))
+
+        def make(desktop):
+            with mock.patch.dict(os.environ,
+                                 {"XDG_CURRENT_DESKTOP": desktop}), \
+                    mock.patch.object(arxiver.time, "sleep", sleep), \
+                    mock.patch("builtins.print"):
+                self.assertTrue(self.make("linux")[0])
+            return entry.read_text(encoding="utf-8")
+
+        entry.parent.mkdir(parents=True)
+        without_menu = "[Desktop Entry]\nType=Application\nName=arXiver\n"
+        entry.write_text(without_menu, encoding="utf-8")
+        self.assertIn("\nActions=settings;\n", make("ubuntu:GNOME"))
+        self.assertEqual(pauses, [(arxiver.GNOME_FORGETS_AFTER, False)])
+        self.assertGreater(arxiver.GNOME_FORGETS_AFTER, 5)
+        # The same entry again, or another desktop: written at once.
+        make("ubuntu:GNOME")
+        entry.write_text(without_menu, encoding="utf-8")
+        self.assertIn("\nActions=settings;\n", make("KDE"))
+        self.assertEqual(len(pauses), 1)
 
     def test_awkward_folder_names(self):
         text = arxiver._desktop_entry(

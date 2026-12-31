@@ -4201,6 +4201,30 @@ def _make_icon_mac(index):
     return made
 
 
+# GNOME's desktop keeps what it first read of an entry for as long as the
+# name, the command, the note and the icon stay the same: a right-button
+# menu that is new or changed never reaches it (stale_app_remove_func in
+# its shell-app-system.c).  An entry that is gone it does drop, some
+# 5 seconds after.
+GNOME_FORGETS_AFTER = 8  # seconds
+
+
+def _replace_entry(entry, text):
+    """Write a program's entry so that GNOME's desktop reads it afresh: an
+    earlier, different one is taken away first, and the new one written
+    once the desktop has dropped it."""
+    try:
+        earlier = entry.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        earlier = None
+    if (earlier not in (None, text)
+            and "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "")):
+        entry.unlink()
+        print("Replacing the earlier icon: a few seconds ...", flush=True)
+        time.sleep(GNOME_FORGETS_AFTER)
+    entry.write_text(text, encoding="utf-8")
+
+
 def _make_icon_linux(index):
     data_home = Path(os.environ.get("XDG_DATA_HOME")
                      or Path.home() / ".local" / "share")
@@ -4214,7 +4238,7 @@ def _make_icon_linux(index):
                             encoding="utf-8")
     text = _desktop_entry(index, icon, settings)
     entry = folder / "arxiver.desktop"
-    entry.write_text(text, encoding="utf-8")
+    _replace_entry(entry, text)
     made = [entry]
     desktop = _desktop_dir()
     if desktop:
@@ -4255,8 +4279,9 @@ def make_icon(cfg):
         words += (f' For this menu, open "{SETTINGS_NAME}" beside it among '
                   "your programs."
                   if sys.platform in ("win32", "darwin") else
-                  " For this menu, click the icon with the right mouse "
-                  'button and choose "Settings, and fetch now".')
+                  " For this menu, find arXiver in the list of your "
+                  "applications, click it there with the right mouse button "
+                  'and choose "Settings, and fetch now".')
     words += (" If you move or rename this folder, make the icon again. To "
               "be rid of it, delete it like any other file.")
     return True, (f"{APP}'s icon is made:\n"

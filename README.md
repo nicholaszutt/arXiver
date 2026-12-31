@@ -124,7 +124,10 @@ fetch is for, or arXiver's menu.
 
 One step further is this menu, in a window of its own, to fetch now or to
 change the settings without your having to find the folder. On Linux it is
-under the icon's right mouse button, as "Settings, and fetch now". Windows
+under the icon's right mouse button, as "Settings, and fetch now": find
+arXiver in the list of your applications and click it there with the right
+mouse button (the file on the Desktop has no such entry). If the entry is
+missing, press `i` once more; if it still is, log out and in again. Windows
 and Mac give an icon no entry of its own there, so on those a second entry
 called **arXiver settings** sits beside the icon.
 
